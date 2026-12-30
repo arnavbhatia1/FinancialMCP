@@ -1,5 +1,8 @@
 # FinancialMCP — Design Spec
 
+> **Historical.** This is the original v0.1 design and no longer matches the code.
+> See [`README.md`](../README.md) for current tools and settings.
+
 ## Overview
 
 A standalone, lightweight MCP server that exposes AI-powered stock analysis and paper trading tools over SSE. Built with Python, backed by yfinance for market data and SQLite for state. No API keys required. Installable via pip.

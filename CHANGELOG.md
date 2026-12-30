@@ -3,6 +3,40 @@
 All notable changes to **financial-mcp-server** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.14] - 2026-12-29
+
+### Changed — check these before upgrading
+- Network transports listen on `127.0.0.1`; set `FINANCIAL_MCP_HOST` to expose.
+- `get_sec_filings` and `get_insider_trades` need `SEC_USER_AGENT`
+  (`Your Name you@example.com`); the package no longer ships a contact.
+- Scores differ: see the scoring fixes below. `relative_strength` is now excess
+  return over SPY, not a ratio.
+- `config.yaml` in the working directory is no longer read.
+- Requires `mcp>=1.23` and `yfinance>=1.0`.
+
+### Added
+- `list_portfolios` tool; `streamable-http` transport.
+
+### Fixed
+- **Paper trading:** a negative buy added cash; concurrent trades could
+  overspend; non-USD symbols were charged as dollars; risk and rebalance used
+  cost instead of market value; the sector risk penalty was always zero.
+- **Scoring:** single-ticker momentum was always 50; negative multiples scored
+  as bargains; JSON `sentiment` crashed; unknown tickers scored 50.
+- **Market tools:** today's bar was excluded; scanner outages looked like
+  "nothing found"; an unlisted option expiry silently used another.
+- **Sources:** FRED failures logged the API key; "GDP Growth" was the GDP level;
+  TIPS auction filter returned nothing.
+- **Server:** one slow tool stalled all others; output could contain `NaN`.
+- CFTC tools could answer for the wrong contract or mix several contracts in
+  one signal. Names now match in any case and resolve to a single contract.
+- `search_sec_filings` returned broken links, the file number as `cik`, and an
+  empty `filing_type`.
+- `get_trending_searches` failed: the endpoint it used returns 404. It now
+  reads Google Trends' RSS feed.
+- `get_treasury_auctions` showed no rate for bills; added `high_discount_rate`.
+- `search_fred_series` without a key now returns an error, not a result row.
+
 ## [0.1.13] - 2026-12-29
 
 ### Fixed
