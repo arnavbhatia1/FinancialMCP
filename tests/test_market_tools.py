@@ -129,3 +129,13 @@ def test_past_calendar_date_is_not_the_next_earnings():
     future = datetime.now().date() + timedelta(days=30)
     assert company._calendar_next_earnings({"Earnings Date": [past]}) is None
     assert company._calendar_next_earnings({"Earnings Date": [past, future]}) == future.isoformat()
+
+
+@pytest.mark.parametrize("tool", [
+    "scan_anomalies", "scan_volume_leaders", "scan_gap_movers",
+])
+def test_scanning_only_unknown_symbols_is_an_error(monkeypatch, tool):
+    blank = [float("nan")] * 40
+    frame = _frame(40, Open=blank, High=blank, Low=blank, Close=blank, Volume=blank)
+    monkeypatch.setattr(anomaly, "yf_download", lambda *a, **k: frame)
+    assert "error" in json.loads(getattr(server, tool)("NOPE"))

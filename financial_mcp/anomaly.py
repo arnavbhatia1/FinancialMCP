@@ -71,6 +71,8 @@ def scan_anomalies(
 
         results: list[dict] = []
         single_ticker = len(symbols) == 1
+        if all(_extract_ticker_df(df, s, single_ticker) is None for s in symbols):
+            return None
 
         for symbol in symbols:
             try:
@@ -131,6 +133,8 @@ def scan_volume_leaders(
 
         results: list[dict] = []
         single_ticker = len(symbols) == 1
+        if all(_extract_ticker_df(df, s, single_ticker) is None for s in symbols):
+            return None
 
         for symbol in symbols:
             try:
@@ -211,6 +215,8 @@ def scan_gap_movers(
 
         results: list[dict] = []
         single_ticker = len(symbols) == 1
+        if all(_extract_ticker_df(df, s, single_ticker) is None for s in symbols):
+            return None
 
         for symbol in symbols:
             try:
