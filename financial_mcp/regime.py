@@ -10,8 +10,6 @@ empty container -- callers never need to handle yfinance errors.
 import logging
 from datetime import datetime, timedelta
 
-import yfinance as yf
-
 from .market_data import yf_download
 from .utils import safe_round
 
@@ -70,13 +68,20 @@ def _classify_regime(score: int, crash_signal: int) -> str:
         return REGIME_CRASH
     if score >= 3:
         return REGIME_BULL
-    if score >= 1:
-        return REGIME_SIDEWAYS
     if score >= -1:
         return REGIME_SIDEWAYS
     if score >= -3:
         return REGIME_HIGH_VOLATILITY
     return REGIME_BEAR
+
+
+def _window(days: int) -> dict:
+    """Download bounds covering the last *days*, including today (end is exclusive)."""
+    now = datetime.now()
+    return {
+        "start": (now - timedelta(days=days)).strftime("%Y-%m-%d"),
+        "end": (now + timedelta(days=1)).strftime("%Y-%m-%d"),
+    }
 
 
 def _compute_signals(spy_close, vix_close) -> dict | None:
@@ -115,15 +120,9 @@ def _compute_signals(spy_close, vix_close) -> dict | None:
         else:
             trend_signal = 0
 
-    # b) Momentum: 20-day return ---------------------------------------------
-    if len(spy_close) >= 20:
-        price_20d_ago = float(spy_close.iloc[-20])
-        if price_20d_ago != 0:
-            return_20d = current_price / price_20d_ago - 1
-        else:
-            return_20d = 0.0
-    else:
-        return_20d = 0.0
+    # b) Momentum: 20-session return ---------------------------------------------
+    price_20d_ago = float(spy_close.iloc[-21])
+    return_20d = current_price / price_20d_ago - 1 if price_20d_ago else 0.0
 
     if return_20d > 0.05:
         momentum_signal = 2
@@ -164,11 +163,8 @@ def _compute_signals(spy_close, vix_close) -> dict | None:
             breadth_signal = -2
 
     # e) Rate of decline: 5-day return (crash detection) ---------------------
-    if len(spy_close) >= 5:
-        price_5d_ago = float(spy_close.iloc[-5])
-        return_5d = (current_price / price_5d_ago - 1) if price_5d_ago != 0 else 0.0
-    else:
-        return_5d = 0.0
+    price_5d_ago = float(spy_close.iloc[-6])
+    return_5d = current_price / price_5d_ago - 1 if price_5d_ago else 0.0
 
     crash_signal = -3 if return_5d < -0.07 else 0
 
@@ -208,16 +204,9 @@ def detect_regime() -> dict | None:
     Returns None on any data-fetching or computation failure.
     """
     try:
-        # Fetch SPY and VIX together for efficiency.
-        end = datetime.now()
-        start = end - timedelta(days=365)
-
-        data = yf_download(
-            ["SPY", "^VIX"],
-            start=start.strftime("%Y-%m-%d"),
-            end=end.strftime("%Y-%m-%d"),
-            progress=False,
-        )
+        # Fetch SPY and VIX together for efficiency. 400 days keeps a margin
+        # above the 200 sessions the long average needs.
+        data = yf_download(["SPY", "^VIX"], progress=False, **_window(400))
 
         if data.empty:
             logger.warning("yf.download returned empty data for SPY/VIX")
@@ -263,15 +252,10 @@ def get_regime_history(months: int = 12) -> list[dict] | None:
     Returns a list of ``{month, regime, score}`` dicts, or None on failure.
     """
     try:
+        months = max(1, months)
         # Need ~200 extra trading days for the SMA calculation.
-        end = datetime.now()
-        start = end - timedelta(days=(months + 12) * 31)
-
         data = yf_download(
-            ["SPY", "^VIX"],
-            start=start.strftime("%Y-%m-%d"),
-            end=end.strftime("%Y-%m-%d"),
-            progress=False,
+            ["SPY", "^VIX"], progress=False, **_window((months + 12) * 31)
         )
 
         if data.empty:
@@ -288,7 +272,6 @@ def get_regime_history(months: int = 12) -> list[dict] | None:
             return None
 
         # Determine which calendar months fall in the requested window.
-        cutoff = end - timedelta(days=months * 31)
         results: list[dict] = []
         processed_months: set[str] = set()
 
@@ -298,7 +281,7 @@ def get_regime_history(months: int = 12) -> list[dict] | None:
             month_key = date.strftime("%Y-%m")
             if month_key in processed_months:
                 continue
-            if date < cutoff:
+            if len(processed_months) >= months:
                 break
 
             # Slice data up to this date to simulate computing signals
@@ -346,25 +329,14 @@ def get_vix_analysis() -> dict | None:
     Returns None on any data-fetching or computation failure.
     """
     try:
-        end = datetime.now()
-        start = end - timedelta(days=365)
+        data = yf_download(["^VIX", "^VIX3M"], progress=False, **_window(365))
 
-        vix_data = yf_download(
-            "^VIX",
-            start=start.strftime("%Y-%m-%d"),
-            end=end.strftime("%Y-%m-%d"),
-            progress=False,
-        )
-
-        if vix_data.empty:
+        if data.empty:
             logger.warning("yf.download returned empty data for VIX analysis")
             return None
 
-        vix_close = vix_data["Close"].dropna()
-        if hasattr(vix_close, "columns"):
-            # Single-ticker download may still produce a DataFrame column.
-            vix_close = vix_close.squeeze()
-
+        closes = data["Close"]
+        vix_close = closes["^VIX"].dropna()
         if vix_close.empty:
             return None
 
@@ -376,14 +348,15 @@ def get_vix_analysis() -> dict | None:
         # Percentile: fraction of past-year observations below the current level.
         percentile_1y = float((vix_close < current).sum() / len(vix_close))
 
-        # Term structure proxy: compare current VIX to its 20-day average.
-        # If current < 20d avg, the curve is in contango (normal); if above,
-        # backwardation (fear premium).
-        if len(vix_close) >= 20:
-            vix_20d_avg = float(vix_close.rolling(window=20).mean().iloc[-1])
-            term_structure = "contango" if current <= vix_20d_avg else "backwardation"
+        # Term structure: spot VIX against 3-month VIX. Spot below is the
+        # normal upward slope (contango); spot above signals acute fear.
+        vix_3m = None
+        if "^VIX3M" in closes and not closes["^VIX3M"].dropna().empty:
+            vix_3m = float(closes["^VIX3M"].dropna().iloc[-1])
+        if vix_3m is None:
+            term_structure = "unknown"
         else:
-            term_structure = "contango"
+            term_structure = "contango" if current <= vix_3m else "backwardation"
 
         # Qualitative signal.
         if current < 12:
@@ -406,6 +379,7 @@ def get_vix_analysis() -> dict | None:
             "high_1y": safe_round(high_1y),
             "low_1y": safe_round(low_1y),
             "term_structure": term_structure,
+            "vix_3m": safe_round(vix_3m),
         }
     except Exception:
         logger.exception("get_vix_analysis failed")

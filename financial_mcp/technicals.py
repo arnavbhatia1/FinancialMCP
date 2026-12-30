@@ -138,6 +138,7 @@ def compute_indicators(hist: pd.DataFrame) -> dict:
     atr_pct = atr / price if price != 0 else None
 
     # -- 52-week range (over available window, max 252 rows) --------------------------
+    # Closing-price range.
     window_52w = close.iloc[-TRADING_DAYS_PER_YEAR:]
     high_52w = float(window_52w.max())
     low_52w = float(window_52w.min())
@@ -336,6 +337,7 @@ def get_price_history(
         if hist is None or hist.empty:
             return None
 
+        hist = hist.dropna(subset=["Close"])
         total_rows = len(hist)
         truncated = total_rows > _MAX_BARS
         window = hist.iloc[-_MAX_BARS:]
@@ -373,6 +375,9 @@ def get_technical_indicators(symbol: str) -> dict | None:
     """Full technical-indicator snapshot for *symbol*, or None on failure."""
     try:
         hist = market_data.get_history(symbol, "1y", "1d")
+        if hist is not None and not hist.empty:
+            # The current session can arrive as a row without a close.
+            hist = hist.dropna(subset=["Close"])
         if hist is None or hist.empty or len(hist) < 50:
             logger.warning(
                 "Insufficient history for %s: need 50 rows, got %s",

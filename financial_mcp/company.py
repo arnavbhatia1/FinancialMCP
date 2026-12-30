@@ -207,7 +207,8 @@ def _nearest_strike_iv(df, spot: float) -> float | None:
         return None
     idx = (df["strike"] - spot).abs().idxmin()
     iv = _nan_to_none(df.loc[idx, "impliedVolatility"])
-    return float(iv) if iv is not None else None
+    # Yahoo sends ~0.00001 as a placeholder when there is no quote.
+    return float(iv) if iv is not None and iv > 0.001 else None
 
 
 def compute_options_metrics(calls_df, puts_df, spot: float | None) -> dict:
@@ -281,16 +282,25 @@ def _calendar_next_earnings(cal) -> str | None:
                 return None
             if not isinstance(dates, (list, tuple)):
                 dates = [dates]
-            return _date_to_iso(dates[0]) if dates else None
+            return _first_upcoming(dates)
         # Old yfinance: DataFrame with an "Earnings Date" row.
         index = getattr(cal, "index", None)
         if index is not None and "Earnings Date" in index:
             row = cal.loc["Earnings Date"]
             values = list(row.dropna()) if hasattr(row, "dropna") else [row]
-            return _date_to_iso(values[0]) if values else None
+            return _first_upcoming(values)
     except Exception:
         logger.debug("calendar parse failed", exc_info=True)
     return None
+
+
+def _first_upcoming(dates) -> str | None:
+    """Earliest of *dates* that is today or later, as ISO text."""
+    today = datetime.now().date().isoformat()
+    upcoming = sorted(
+        iso for iso in map(_date_to_iso, dates) if iso and iso[:10] >= today
+    )
+    return upcoming[0] if upcoming else None
 
 
 def _date_to_iso(value) -> str | None:
@@ -327,13 +337,8 @@ def get_ticker_news(symbol: str, count: int = 10) -> dict | None:
             logger.warning("news fetch failed for %s", symbol, exc_info=True)
             items = []
 
-        news = []
-        for item in items:
-            parsed = parse_news_item(item)
-            if parsed is not None:
-                news.append(parsed)
-            if len(news) >= count:
-                break
+        parsed = (parse_news_item(item) for item in items)
+        news = [item for item in parsed if item is not None][:max(count, 0)]
 
         return {"symbol": symbol, "count": len(news), "news": news}
     except Exception:
@@ -460,7 +465,14 @@ def get_options_snapshot(symbol: str, expiry: str = "") -> dict | None:
         if not expiries:
             return None
 
-        chosen = expiry if expiry in expiries else expiries[0]
+        if expiry and expiry not in expiries:
+            return {
+                "error": (
+                    f"No {expiry} expiry for {symbol}. Available: "
+                    f"{', '.join(expiries[:12])}"
+                )
+            }
+        chosen = expiry or expiries[0]
         chain = t.option_chain(chosen)
 
         spot = None

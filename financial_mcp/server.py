@@ -748,11 +748,13 @@ def scan_anomalies(symbols: str = "", lookback_days: int = 30) -> str:
 
     Args:
         symbols: Comma-separated symbols. Empty uses 50 major tickers.
-        lookback_days: Analysis window.
+        lookback_days: Sessions that today is compared against (5-250).
     """
     try:
         sym_list = _parse_symbols(symbols)
         data = anomaly.scan_anomalies(sym_list, lookback_days)
+        if data is None:
+            return _error("scan_anomalies", "Could not fetch market data")
         return _json({"count": len(data), "anomalies": data})
     except Exception as e:
         logger.exception("scan_anomalies failed")
@@ -770,6 +772,8 @@ def scan_volume_leaders(symbols: str = "", min_ratio: float = 2.0) -> str:
     try:
         sym_list = _parse_symbols(symbols)
         data = anomaly.scan_volume_leaders(sym_list, min_ratio)
+        if data is None:
+            return _error("scan_volume_leaders", "Could not fetch market data")
         return _json({"count": len(data), "leaders": data})
     except Exception as e:
         logger.exception("scan_volume_leaders failed")
@@ -787,6 +791,8 @@ def scan_gap_movers(symbols: str = "", min_gap_pct: float = 2.0) -> str:
     try:
         sym_list = _parse_symbols(symbols)
         data = anomaly.scan_gap_movers(sym_list, min_gap_pct)
+        if data is None:
+            return _error("scan_gap_movers", "Could not fetch market data")
         return _json({"count": len(data), "movers": data})
     except Exception as e:
         logger.exception("scan_gap_movers failed")

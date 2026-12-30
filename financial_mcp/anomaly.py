@@ -12,8 +12,6 @@ import logging
 import math
 from datetime import datetime, timedelta
 
-import yfinance as yf
-
 from .market_data import yf_download
 
 logger = logging.getLogger(__name__)
@@ -36,10 +34,12 @@ _DEFAULT_SYMBOLS: list[str] = [
 def scan_anomalies(
     symbols: list[str] | None = None,
     lookback_days: int = 30,
-) -> list[dict]:
+) -> list[dict] | None:
     """Scan *symbols* for anomalies over the last *lookback_days*.
 
-    Returns a list of dicts sorted by ``total_score`` descending.  Each dict
+    *lookback_days* is the number of sessions today is compared against.
+
+    Returns None when no data could be fetched, otherwise a list of dicts sorted by ``total_score`` descending.  Each dict
     has keys ``symbol``, ``anomalies`` (list of anomaly dicts), and
     ``total_score``.  Only symbols with at least one anomaly are included.
 
@@ -54,7 +54,7 @@ def scan_anomalies(
         # Fetch enough history for 52-week high/low and volatility calcs.
         # 52 weeks ~ 365 days; add buffer for weekends/holidays.
         fetch_days = max(lookback_days, 400)
-        end = datetime.now()
+        end = datetime.now() + timedelta(days=1)  # end is exclusive
         start = end - timedelta(days=fetch_days)
 
         df = yf_download(
@@ -67,7 +67,7 @@ def scan_anomalies(
 
         if df is None or df.empty:
             logger.info("scan_anomalies: no data returned from yf.download")
-            return []
+            return None
 
         results: list[dict] = []
         single_ticker = len(symbols) == 1
@@ -96,13 +96,13 @@ def scan_anomalies(
         return results
     except Exception:
         logger.exception("scan_anomalies failed")
-        return []
+        return None
 
 
 def scan_volume_leaders(
     symbols: list[str] | None = None,
     min_ratio: float = 2.0,
-) -> list[dict]:
+) -> list[dict] | None:
     """Find symbols whose today's volume exceeds their 20-day average.
 
     If *symbols* is None, scans the default list of 50 major tickers.
@@ -114,7 +114,7 @@ def scan_volume_leaders(
         if not symbols:
             return []
 
-        end = datetime.now()
+        end = datetime.now() + timedelta(days=1)  # end is exclusive
         start = end - timedelta(days=40)  # ~20 trading days with buffer
 
         df = yf_download(
@@ -127,7 +127,7 @@ def scan_volume_leaders(
 
         if df is None or df.empty:
             logger.info("scan_volume_leaders: no data returned")
-            return []
+            return None
 
         results: list[dict] = []
         single_ticker = len(symbols) == 1
@@ -176,13 +176,13 @@ def scan_volume_leaders(
         return results
     except Exception:
         logger.exception("scan_volume_leaders failed")
-        return []
+        return None
 
 
 def scan_gap_movers(
     symbols: list[str] | None = None,
     min_gap_pct: float = 2.0,
-) -> list[dict]:
+) -> list[dict] | None:
     """Find symbols that gapped up or down at the open.
 
     If *symbols* is None, scans the default list of 50 major tickers.
@@ -194,7 +194,7 @@ def scan_gap_movers(
         if not symbols:
             return []
 
-        end = datetime.now()
+        end = datetime.now() + timedelta(days=1)  # end is exclusive
         start = end - timedelta(days=10)  # need today + previous close
 
         df = yf_download(
@@ -207,7 +207,7 @@ def scan_gap_movers(
 
         if df is None or df.empty:
             logger.info("scan_gap_movers: no data returned")
-            return []
+            return None
 
         results: list[dict] = []
         single_ticker = len(symbols) == 1
@@ -218,9 +218,9 @@ def scan_gap_movers(
                 if ticker_df is None or len(ticker_df) < 2:
                     continue
 
-                opens = ticker_df["Open"].dropna()
-                closes = ticker_df["Close"].dropna()
-                if len(opens) < 2 or len(closes) < 2:
+                rows = ticker_df.dropna(subset=["Open", "Close"])
+                opens, closes = rows["Open"], rows["Close"]
+                if len(rows) < 2:
                     continue
 
                 today_open = float(opens.iloc[-1])
@@ -252,7 +252,7 @@ def scan_gap_movers(
         return results
     except Exception:
         logger.exception("scan_gap_movers failed")
-        return []
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -326,7 +326,7 @@ def _compute_rsi(closes, period: int = 14) -> float | None:
             avg_loss = (avg_loss * (period - 1) + float(losses.iloc[i])) / period
 
         if avg_loss == 0:
-            return 100.0
+            return 100.0 if avg_gain > 0 else 50.0
 
         rs = avg_gain / avg_loss
         rsi = 100.0 - (100.0 / (1.0 + rs))
@@ -356,19 +356,21 @@ def _detect_anomalies(
     if len(closes) < 21:
         return anomalies
 
+    baseline = max(5, min(lookback_days, 250))
+
     # -- Volume spike ----------------------------------------------------------
     try:
         if len(volumes) >= 21:
             volume_today = float(volumes.iloc[-1])
-            volume_avg_20d = float(volumes.iloc[-21:-1].mean())
-            if volume_avg_20d > 0:
-                volume_ratio = volume_today / volume_avg_20d
+            volume_avg = float(volumes.iloc[-(baseline + 1):-1].mean())
+            if volume_avg > 0:
+                volume_ratio = volume_today / volume_avg
                 if volume_ratio > 3.0:
                     anomalies.append({
                         "type": "volume_spike",
                         "score": min(10, int(volume_ratio)),
                         "description": (
-                            f"{symbol} volume {volume_ratio:.1f}x the 20-day average"
+                            f"{symbol} volume {volume_ratio:.1f}x the {baseline}-day average"
                         ),
                         "value": round(volume_ratio, 2),
                     })
@@ -401,16 +403,16 @@ def _detect_anomalies(
         if len(highs) >= 21 and len(lows) >= 21:
             ranges = highs - lows
             today_range = float(ranges.iloc[-1])
-            avg_range_20d = float(ranges.iloc[-21:-1].mean())
-            if avg_range_20d > 0:
-                range_ratio = today_range / avg_range_20d
+            avg_range = float(ranges.iloc[-(baseline + 1):-1].mean())
+            if avg_range > 0:
+                range_ratio = today_range / avg_range
                 if range_ratio > 2.0:
                     anomalies.append({
                         "type": "unusual_range",
                         "score": min(10, int(range_ratio * 2)),
                         "description": (
                             f"{symbol} intraday range {range_ratio:.1f}x "
-                            f"the 20-day average"
+                            f"the {baseline}-day average"
                         ),
                         "value": round(range_ratio, 2),
                     })
@@ -451,9 +453,10 @@ def _detect_anomalies(
     # -- Volatility expansion --------------------------------------------------
     try:
         daily_returns = closes.pct_change().dropna()
-        if len(daily_returns) >= 30:
+        window = max(10, baseline)
+        if len(daily_returns) >= window:
             vol_5d = float(daily_returns.iloc[-5:].std())
-            vol_30d = float(daily_returns.iloc[-30:].std())
+            vol_30d = float(daily_returns.iloc[-window:].std())
             if vol_30d > 0:
                 vol_ratio = vol_5d / vol_30d
                 if vol_ratio > 2.0:
@@ -462,7 +465,7 @@ def _detect_anomalies(
                         "score": min(10, int(vol_ratio * 2)),
                         "description": (
                             f"{symbol} 5-day volatility {vol_ratio:.1f}x "
-                            f"the 30-day volatility"
+                            f"the {window}-day volatility"
                         ),
                         "value": round(vol_ratio, 2),
                     })
