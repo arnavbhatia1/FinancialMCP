@@ -7,7 +7,12 @@ from .utils import as_number, normalize_symbol
 
 logger = logging.getLogger(__name__)
 
-_TRADABLE_TYPES = {"stock", "etf", "mutualfund"}
+_TRADABLE_TYPES = {"stock", "etf", "mutualfund", "cryptocurrency"}
+
+
+def _not_a_security(symbol: str) -> bool:
+    """Indexes, FX pairs and futures, recognisable from the symbol alone."""
+    return symbol.startswith("^") or symbol.endswith(("=X", "=F"))
 
 
 class PaperBroker:
@@ -37,6 +42,9 @@ class PaperBroker:
 
     def _execute(self, action: str, symbol: str, shares: int, **record) -> dict:
         symbol = normalize_symbol(symbol)
+
+        if action == "buy" and _not_a_security(symbol):
+            return _refused(f"{symbol} is not a tradable security")
 
         count = as_number(shares)
         if count is None or count <= 0 or not count.is_integer():

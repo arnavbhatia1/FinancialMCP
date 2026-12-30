@@ -8,6 +8,7 @@ import pytest
 from financial_mcp import broker, db, engine, market_data, portfolio, server
 
 PRICES = {"AAA": 100.0, "BBB": 50.0, "VXUS": 60.0}
+_REAL_BENCHMARK = portfolio._compute_benchmark_return
 
 
 @pytest.fixture(autouse=True)
@@ -181,3 +182,40 @@ def test_create_portfolio_accepts_any_case():
     out = json.loads(server.create_portfolio(50_000, "Moderate", " LONG "))
     assert out["risk_profile"] == "moderate"
     assert out["investment_horizon"] == "long"
+
+
+def test_benchmark_is_measured_from_the_last_close_before_creation(monkeypatch):
+    import pandas as pd
+    from types import SimpleNamespace
+
+    closes = pd.DataFrame(
+        {"Close": [400.0, 500.0, 550.0]},
+        index=pd.DatetimeIndex(["2026-12-28", "2026-12-29", "2027-01-04"], tz="America/New_York"),
+    )
+    asked = {}
+
+    def history(start, end):
+        asked["start"] = start
+        return closes
+
+    monkeypatch.setattr(market_data, "ticker", lambda s: SimpleNamespace(history=history))
+
+    # Created on a UTC date the market has not traded yet.
+    assert round(_REAL_BENCHMARK("2026-12-30"), 4) == 0.1
+    assert asked["start"] < "2026-12-29"
+
+
+def test_usd_crypto_can_still_be_traded(monkeypatch):
+    pid = _new()
+    monkeypatch.setattr(
+        market_data, "get_asset_profile",
+        lambda s: {"asset_type": "cryptocurrency", "currency": "USD"},
+    )
+    assert broker.PaperBroker(pid).execute_buy("AAA", 1)["success"] is True
+
+
+@pytest.mark.parametrize("symbol", ["^GSPC", "EURUSD=X", "CL=F"])
+def test_indexes_fx_and_futures_are_refused_even_without_quote_data(isolated, symbol):
+    pid = _new()
+    isolated[symbol] = 100.0  # profile lookup may be rate-limited and say "stock"
+    assert broker.PaperBroker(pid).execute_buy(symbol, 1)["success"] is False

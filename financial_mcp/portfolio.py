@@ -297,16 +297,19 @@ def _earlier_snapshots(portfolio_id: str) -> list[dict]:
 
 
 def _compute_benchmark_return(start_date: str) -> float:
-    """SPY total return from *start_date* through today."""
+    """SPY return since the last close on or before *start_date*."""
     try:
         end = datetime.now(timezone.utc) + timedelta(days=1)  # end is exclusive
+        # Look back far enough to span a weekend or holiday.
+        lookback = datetime.fromisoformat(start_date) - timedelta(days=7)
         hist = market_data.ticker("SPY").history(
-            start=start_date, end=end.strftime("%Y-%m-%d")
+            start=lookback.strftime("%Y-%m-%d"), end=end.strftime("%Y-%m-%d")
         )
         closes = hist["Close"].dropna()
-        if len(closes) < 2:
+        before = closes[closes.index.strftime("%Y-%m-%d") <= start_date]
+        if before.empty:
             return 0.0
-        return float(closes.iloc[-1] / closes.iloc[0] - 1)
+        return float(closes.iloc[-1] / before.iloc[-1] - 1)
     except Exception:
         logger.debug("Benchmark (SPY) fetch failed; returning 0.0")
         return 0.0
