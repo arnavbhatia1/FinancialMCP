@@ -182,4 +182,5 @@ def test_every_error_names_its_tool(monkeypatch, call):
     from financial_mcp import fred
 
     monkeypatch.setattr(fred, "_check_api_key", lambda: False)
+    monkeypatch.setattr(fred, "_csv_observations", lambda *a: None)
     assert set(json.loads(call())) == {"error", "tool"}

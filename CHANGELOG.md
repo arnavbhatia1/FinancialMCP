@@ -3,6 +3,16 @@
 All notable changes to **financial-mcp-server** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.15] - 2026-12-29
+
+### Changed
+- `get_economic_indicator`, `get_yield_curve` and `get_economic_snapshot` work
+  without a FRED key, using FRED's public CSV download. Without a key, series
+  titles and units are empty.
+
+### Fixed
+- A FRED outage returned a yield curve or snapshot of blanks instead of an error.
+
 ## [0.1.14] - 2026-12-29
 
 ### Changed — check these before upgrading

@@ -115,6 +115,7 @@ def test_snapshot_gdp_growth_is_a_growth_rate():
 
 def test_holiday_gap_does_not_blank_the_latest_value(monkeypatch):
     rows = [{"date": "2026-12-25", "value": "."}, {"date": "2026-12-24", "value": "4.5"}]
+    monkeypatch.setattr(fred, "_api_key", "key")
     monkeypatch.setattr(fred, "_get", lambda *a: {"observations": rows})
     assert fred._latest_value("DGS10") == {"value": 4.5, "date": "2026-12-24"}
 

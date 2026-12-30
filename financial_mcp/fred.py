@@ -3,18 +3,24 @@
 Every public function catches exceptions internally and returns None or an
 empty container -- callers never need to handle FRED API errors.
 
-Requires a free API key set via the FRED_API_KEY environment variable.
-Get one at https://fred.stlouisfed.org/docs/api/api_key.html
+Data comes from FRED's public CSV download when no key is set. A free key
+(FRED_API_KEY) adds series search and series titles/units. Get one at https://fred.stlouisfed.org/docs/api/api_key.html
 """
 
+import csv
 import logging
 import os
+import re
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date, timedelta
 
 import requests
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.stlouisfed.org/fred"
+CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+_SERIES_ID = re.compile(r"[A-Za-z0-9_]{1,40}")
 
 _api_key = os.environ.get("FRED_API_KEY", "")
 
@@ -79,6 +85,31 @@ def _get(endpoint: str, params: dict) -> dict | None:
         return None
 
 
+def _csv_observations(
+    series_id: str, start_date: str | None = None, end_date: str | None = None
+) -> list[dict] | None:
+    """All observations from the keyless CSV download, newest first, or None."""
+    # A comma or "&" would ask for something other than one series.
+    if not _SERIES_ID.fullmatch(series_id):
+        return None
+    params = {"id": series_id}
+    if start_date:
+        params["cosd"] = start_date
+    if end_date:
+        params["coed"] = end_date
+    try:
+        resp = requests.get(CSV_URL, params=params, timeout=30)
+        resp.raise_for_status()
+        rows = list(csv.reader(resp.text.splitlines()))[1:]
+        return [
+            {"date": day, "value": float(raw) if raw not in ("", ".") else None}
+            for day, raw in reversed(rows)
+        ]
+    except (requests.RequestException, ValueError):
+        logger.error("FRED download failed for %s", series_id)
+        return None
+
+
 def _fetch_series_info(series_id: str) -> dict:
     """Fetch title and units for a series. Returns {} on failure."""
     data = _get("series", {"series_id": series_id})
@@ -100,6 +131,14 @@ def _latest_value(series_id: str) -> dict | None:
 
     Returns ``{"value": float_or_str, "date": str}`` or None.
     """
+    if not _check_api_key():
+        # Far enough back to include the latest quarterly figure.
+        since = (date.today() - timedelta(days=400)).isoformat()
+        rows = _csv_observations(series_id, since)
+        if not rows:
+            return None
+        return next((o for o in rows if o["value"] is not None), rows[0])
+
     data = _get(
         "series/observations",
         {"series_id": series_id, "sort_order": "desc", "limit": 10},
@@ -115,6 +154,12 @@ def _latest_value(series_id: str) -> dict | None:
     except (KeyError, IndexError, ValueError):
         logger.warning("Could not parse latest value for %s", series_id)
         return None
+
+
+def _latest_values(series_ids) -> list[dict | None]:
+    """Latest value of each series, fetched together: one at a time takes ~30s."""
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(_latest_value, series_ids))
 
 
 # ---------------------------------------------------------------------------
@@ -143,12 +188,20 @@ def get_series(
     -------
     dict | None
         ``{series_id, title, units, observations: [{date, value}]}``
-        or the no-key error dict, or None on failure.
+        or None on failure. Without a key, title and units are empty.
     """
-    if not _check_api_key():
-        return dict(_NO_KEY_ERROR)
-
     limit = max(1, limit)
+    if not _check_api_key():
+        rows = _csv_observations(series_id, start_date, end_date)
+        if rows is None:
+            return None
+        return {
+            "series_id": series_id,
+            "title": "",
+            "units": "",
+            "observations": rows[:limit],
+        }
+
     try:
         # Observations -------------------------------------------------------
         params: dict = {
@@ -192,17 +245,14 @@ def get_yield_curve() -> dict | None:
     -------
     dict | None
         ``{date, rates: {1mo: x, ..., 30yr: x}, inverted: bool,
-        spread_10y2y: float}`` or the no-key error dict, or None on failure.
+        spread_10y2y: float}`` or None when nothing could be fetched.
     """
-    if not _check_api_key():
-        return dict(_NO_KEY_ERROR)
-
     try:
         rates: dict[str, float | None] = {}
         latest_date: str | None = None
 
-        for series_id, label in _YIELD_CURVE_SERIES.items():
-            result = _latest_value(series_id)
+        results = _latest_values(_YIELD_CURVE_SERIES)
+        for label, result in zip(_YIELD_CURVE_SERIES.values(), results):
             if result is not None:
                 rates[label] = result["value"]
                 # Track the most recent date across all maturities.
@@ -212,6 +262,9 @@ def get_yield_curve() -> dict | None:
                     latest_date = result["date"]
             else:
                 rates[label] = None
+
+        if all(value is None for value in rates.values()):
+            return None
 
         rate_10y = rates.get("10yr")
         rate_2y = rates.get("2yr")
@@ -241,17 +294,14 @@ def get_economic_snapshot() -> dict | None:
     -------
     dict | None
         ``{date, indicators: {gdp_growth: {value, date, name}, ...}}``
-        or the no-key error dict, or None on failure.
+        or None when nothing could be fetched.
     """
-    if not _check_api_key():
-        return dict(_NO_KEY_ERROR)
-
     try:
         indicators: dict[str, dict] = {}
         latest_date: str | None = None
 
-        for key, (series_id, display_name) in _SNAPSHOT_SERIES.items():
-            result = _latest_value(series_id)
+        results = _latest_values(sid for sid, _ in _SNAPSHOT_SERIES.values())
+        for (key, (series_id, display_name)), result in zip(_SNAPSHOT_SERIES.items(), results):
             if result is not None:
                 indicators[key] = {
                     "value": result["value"],
@@ -270,6 +320,9 @@ def get_economic_snapshot() -> dict | None:
                     "name": display_name,
                     "series_id": series_id,
                 }
+
+        if all(item["value"] is None for item in indicators.values()):
+            return None
 
         return {
             "date": latest_date,
