@@ -69,6 +69,7 @@ def get_positioning(market_name: str, limit: int = 10) -> dict | None:
             logger.info("No COT data found for market '%s'", market_name)
             return None
 
+        limit = max(1, limit)
         params = {
             "$where": f"cftc_contract_market_code='{code}'",
             "$order": "report_date_as_yyyy_mm_dd DESC",
@@ -169,37 +170,6 @@ def get_smart_money_signal(market_name: str) -> dict | None:
             "get_smart_money_signal failed for '%s'", market_name
         )
         return None
-
-
-def list_markets(query: str | None = None) -> list[str]:
-    """Return distinct market names available in the legacy COT report.
-
-    Optionally filters to names containing *query*.  Returns an empty list
-    on failure.
-    """
-    try:
-        params: dict[str, str] = {
-            "$select": "distinct market_and_exchange_names",
-            "$order": "market_and_exchange_names ASC",
-            "$limit": "5000",
-        }
-        if query:
-            params["$where"] = (
-                f"market_and_exchange_names like '%{query}%'"
-            )
-
-        resp = requests.get(_BASE_URL, params=params, timeout=_REQUEST_TIMEOUT)
-        resp.raise_for_status()
-        rows = resp.json()
-
-        return [
-            row["market_and_exchange_names"]
-            for row in rows
-            if "market_and_exchange_names" in row
-        ]
-    except Exception:
-        logger.exception("list_markets failed (query=%s)", query)
-        return []
 
 
 # ---------------------------------------------------------------------------

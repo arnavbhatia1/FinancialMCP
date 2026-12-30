@@ -11,7 +11,7 @@ empty container -- callers never need to handle Treasury API errors.
 
 import logging
 import xml.etree.ElementTree as ET
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 
@@ -103,50 +103,41 @@ def _safe_float(value) -> float | None:
 # ---------------------------------------------------------------------------
 
 def get_treasury_rates(days: int = 30) -> dict | None:
-    """Return recent average interest rates for major Treasury securities.
+    """Average interest rates for marketable Treasury securities.
 
-    Queries the Fiscal Data ``avg_interest_rates`` endpoint, sorted by most
-    recent record date, and filters to Treasury Bills, Notes, Bonds, and TIPS.
+    The source is monthly. Rows dated within the last *days* are returned, and
+    always at least the latest month.
 
     Returns ``{"rates": [{"date": ..., "security_type": ...,
     "avg_interest_rate": ...}, ...]}`` or None on failure.
     """
     try:
-        # avg_interest_rates is monthly with ~15-20 rows per month (one per
-        # security description). Fetch a wide enough window that the recent
-        # marketable types are always captured, even for a small `days`.
-        page_size = max(days, 40)
+        # ~20 rows per month; 1000 rows is about four years.
         url = (
             f"{_FISCAL_DATA_BASE}/v2/accounting/od/avg_interest_rates"
-            f"?sort=-record_date&page[size]={page_size}"
+            f"?sort=-record_date&page[size]=1000"
         )
         resp = _fiscal_get(url)
         if resp is None:
             return None
 
-        payload = resp.json()
-        records = payload.get("data", [])
-        if not records:
+        # The human-readable security name lives in `security_desc`;
+        # `security_type_desc` only holds "Marketable"/"Non-marketable".
+        rates = [
+            {
+                "date": rec.get("record_date", ""),
+                "security_type": rec.get("security_desc"),
+                "avg_interest_rate": _safe_float(rec.get("avg_interest_rate_amt")),
+            }
+            for rec in resp.json().get("data", [])
+            if rec.get("security_desc") in _ALLOWED_SECURITY_TYPES
+        ]
+        if not rates:
             return {"rates": []}
 
-        rates = []
-        for rec in records:
-            # The human-readable security name ("Treasury Bills", "Treasury
-            # Notes", ...) lives in `security_desc`. `security_type_desc` only
-            # holds "Marketable"/"Non-marketable", so filtering on it returned
-            # nothing.
-            security_type = rec.get("security_desc", "")
-            if security_type not in _ALLOWED_SECURITY_TYPES:
-                continue
-
-            rate = _safe_float(rec.get("avg_interest_rate_amt"))
-            rates.append({
-                "date": rec.get("record_date", ""),
-                "security_type": security_type,
-                "avg_interest_rate": rate,
-            })
-
-        return {"rates": rates}
+        cutoff = (date.today() - timedelta(days=max(days, 0))).isoformat()
+        cutoff = min(cutoff, max(r["date"] for r in rates))
+        return {"rates": [r for r in rates if r["date"] >= cutoff]}
     except Exception:
         logger.exception("get_treasury_rates failed")
         return None
@@ -185,10 +176,11 @@ def get_yield_curve_daily(days: int = 5) -> list[dict] | None:
     """
     try:
         year = datetime.now(timezone.utc).year
+        days = max(days, 1)
         rows = _fetch_yield_xml(year)
-        # Early in a new year the current-year feed can be empty; fall back.
-        if not rows:
-            rows = _fetch_yield_xml(year - 1)
+        # Early in a year the current feed holds few (or no) days.
+        if len(rows) < days:
+            rows = _fetch_yield_xml(year - 1) + rows
 
         # Feed is chronological; newest dates are last. Return newest-first.
         rows.sort(key=lambda r: r["date"], reverse=True)
@@ -198,91 +190,72 @@ def get_yield_curve_daily(days: int = 5) -> list[dict] | None:
         return None
 
 
-def get_debt_outstanding() -> dict | None:
-    """Return the most recent total public debt outstanding.
-
-    Queries the Fiscal Data ``debt_to_penny`` endpoint for the latest record.
-
-    Returns ``{"date": ..., "total_debt": ..., "public_debt": ...,
-    "intragovernmental_debt": ...}`` (values are floats in dollars) or None
-    on failure.
-    """
-    try:
-        url = (
-            f"{_FISCAL_DATA_BASE}/v2/accounting/od/debt_to_penny"
-            f"?sort=-record_date&page[size]=1"
-        )
-        resp = _fiscal_get(url)
-        if resp is None:
-            return None
-
-        payload = resp.json()
-        records = payload.get("data", [])
-        if not records:
-            return None
-
-        rec = records[0]
-        return {
-            "date": rec.get("record_date", ""),
-            "total_debt": _safe_float(rec.get("tot_pub_debt_out_amt")),
-            "public_debt": _safe_float(rec.get("debt_held_public_amt")),
-            "intragovernmental_debt": _safe_float(
-                rec.get("intragov_hold_amt")
-            ),
-        }
-    except Exception:
-        logger.exception("get_debt_outstanding failed")
-        return None
+# How the API is asked for each kind of security. TIPS and floating-rate notes
+# are stored as notes and bonds with a flag, not as types of their own.
+_AUCTION_FILTERS = {
+    "bill": "security_type:eq:Bill",
+    "note": "security_type:eq:Note",
+    "bond": "security_type:eq:Bond",
+    "tips": "inflation_index_security:eq:Yes",
+    "frn": "floating_rate:eq:Yes",
+}
 
 
 def get_treasury_auctions(
     security_type: str | None = None,
     days: int = 30,
 ) -> list[dict] | None:
-    """Return recent Treasury auction results.
+    """Treasury auctions from the last *days* days, plus announced ones.
 
-    Queries the Fiscal Data ``auctions_query`` endpoint.  Optionally filters
-    to a single *security_type* (e.g. ``"Bill"``, ``"Note"``, ``"Bond"``).
+    *security_type* is Bill, Note, Bond, TIPS or FRN. If the source has nothing
+    that recent, the window ends at its latest auction instead, so check
+    ``auction_date``.
 
     Returns a list of dicts with keys: auction_date, security_type,
-    security_term, high_yield, high_discount_rate, bid_to_cover_ratio, total_accepted.
-    Returns None on failure or an empty list if no results.
+    security_term, high_yield, high_discount_rate, bid_to_cover_ratio,
+    total_accepted. None on failure. Raises ValueError for an unknown type.
     """
+    clause = None
+    if security_type:
+        clause = _AUCTION_FILTERS.get(security_type.strip().lower())
+        if clause is None:
+            raise ValueError(
+                f"Unknown security_type '{security_type}'. "
+                "Use Bill, Note, Bond, TIPS or FRN."
+            )
     try:
         url = (
             f"{_FISCAL_DATA_BASE}/v1/accounting/od/auctions_query"
-            f"?sort=-auction_date&page[size]={days}"
+            f"?sort=-auction_date&page[size]=1000"
         )
-        if security_type is not None:
-            url += f"&filter=security_type:eq:{security_type}"
+        if clause:
+            url += f"&filter={clause}"
 
         resp = _fiscal_get(url)
         if resp is None:
             return None
 
-        payload = resp.json()
-        records = payload.get("data", [])
+        records = resp.json().get("data", [])
         if not records:
             return []
 
-        results = []
-        for rec in records:
-            results.append({
+        latest = date.fromisoformat(records[0]["auction_date"])
+        start = (min(date.today(), latest) - timedelta(days=max(days, 0))).isoformat()
+
+        return [
+            {
                 "auction_date": rec.get("auction_date", ""),
                 "security_type": rec.get("security_type", ""),
                 "security_term": rec.get("security_term", ""),
                 "high_yield": _safe_float(rec.get("high_yield")),
                 # Bills are sold at a discount and report this instead.
                 "high_discount_rate": _safe_float(rec.get("high_discnt_rate")),
-                "bid_to_cover_ratio": _safe_float(
-                    rec.get("bid_to_cover_ratio")
-                ),
-                "total_accepted": _safe_float(
-                    rec.get("total_accepted")
-                ),
-            })
-
-        return results
+                "bid_to_cover_ratio": _safe_float(rec.get("bid_to_cover_ratio")),
+                "total_accepted": _safe_float(rec.get("total_accepted")),
+            }
+            for rec in records
+            if rec.get("auction_date", "") >= start
+        ]
     except Exception:
         logger.exception("get_treasury_auctions failed")
         return None

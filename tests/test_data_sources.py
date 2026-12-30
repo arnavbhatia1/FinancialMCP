@@ -95,7 +95,7 @@ def test_sec_search_reports_cik_form_and_document_url(monkeypatch):
 
 
 def test_bill_auctions_carry_the_discount_rate(monkeypatch):
-    record = {"security_type": "Bill", "high_yield": "null", "high_discnt_rate": "4.050000"}
+    record = {"auction_date": "2026-10-15", "security_type": "Bill", "high_yield": "null", "high_discnt_rate": "4.050000"}
     monkeypatch.setattr(
         treasury, "_fiscal_get", lambda url: FakeResponse({"data": [record]})
     )

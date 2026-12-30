@@ -42,7 +42,7 @@ _YIELD_CURVE_SERIES = {
 
 # Economic snapshot indicators: key -> (series_id, display_name).
 _SNAPSHOT_SERIES = {
-    "gdp_growth":    ("GDP",              "GDP Growth (annualized)"),
+    "gdp_growth":    ("A191RL1Q225SBEA",  "Real GDP Growth (% annualized)"),
     "cpi":           ("CPIAUCSL",         "CPI (all items)"),
     "unemployment":  ("UNRATE",           "Unemployment Rate"),
     "fed_funds":     ("FEDFUNDS",         "Federal Funds Rate"),
@@ -71,8 +71,11 @@ def _get(endpoint: str, params: dict) -> dict | None:
         resp = requests.get(url, params=params, timeout=15)
         resp.raise_for_status()
         return resp.json()
-    except requests.RequestException:
-        logger.exception("FRED request failed: %s", endpoint)
+    except requests.RequestException as e:
+        # Never log the exception itself: its text holds the URL with the key.
+        status = getattr(e.response, "status_code", None)
+        logger.error("FRED request failed: %s (%s, status %s)",
+                     endpoint, type(e).__name__, status)
         return None
 
 
@@ -99,15 +102,15 @@ def _latest_value(series_id: str) -> dict | None:
     """
     data = _get(
         "series/observations",
-        {"series_id": series_id, "sort_order": "desc", "limit": 1},
+        {"series_id": series_id, "sort_order": "desc", "limit": 10},
     )
     if data is None:
         return None
     try:
-        obs = data["observations"][0]
-        raw_value = obs["value"]
-        # FRED uses "." for missing/unavailable data points.
-        value = float(raw_value) if raw_value != "." else None
+        observations = data["observations"]
+        # FRED uses "." for holidays and other gaps; skip to the last real one.
+        obs = next((o for o in observations if o["value"] != "."), observations[0])
+        value = float(obs["value"]) if obs["value"] != "." else None
         return {"value": value, "date": obs["date"]}
     except (KeyError, IndexError, ValueError):
         logger.warning("Could not parse latest value for %s", series_id)
@@ -145,6 +148,7 @@ def get_series(
     if not _check_api_key():
         return dict(_NO_KEY_ERROR)
 
+    limit = max(1, limit)
     try:
         # Observations -------------------------------------------------------
         params: dict = {

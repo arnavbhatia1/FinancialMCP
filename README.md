@@ -7,7 +7,7 @@ server with **43 tools** for prices, technicals, fundamentals, news, earnings, o
 analyst ratings, SEC filings, macro data, futures positioning, market-regime detection,
 and paper trading — usable by any MCP-compatible LLM or agent (Claude, Cursor, and more).
 
-**No API keys required** to get started. Data comes from yfinance, SEC EDGAR, CFTC,
+**No API keys required** to get started (two SEC tools ask for a contact, see Optional settings). Data comes from yfinance, SEC EDGAR, CFTC,
 Treasury.gov, and Google Trends.
 
 ---
@@ -154,7 +154,7 @@ This is just a reference for what's available.
 | Tool | What it does |
 |------|-------------|
 | `get_sec_filings` | 10-K, 10-Q, 8-K filings for any public company |
-| `get_insider_trades` | Insider buys/sells (Forms 3/4/5) |
+| `get_insider_trades` | Insider transaction filings (Forms 3/4/5) with links |
 | `search_sec_filings` | Full-text search across all SEC filings |
 
 ### Macro & Economic
@@ -216,6 +216,7 @@ Everything works out of the box. These are only if you want to customize:
 | Environment variable | What it does | Default |
 |----------------------|--------------|---------|
 | `FRED_API_KEY` | Unlocks the FRED macro tools — [grab a free key](https://fred.stlouisfed.org/docs/api/api_key.html) | unset (FRED tools limited) |
+| `SEC_USER_AGENT` | `Your Name you@example.com`; SEC requires a contact for `get_sec_filings` and `get_insider_trades` | project name only |
 | `FINANCIAL_MCP_DB_PATH` | Where paper-trading data is stored | `~/.financial-mcp/financial_mcp.db` |
 | `FINANCIAL_MCP_TRANSPORT` | `stdio` (for AI apps) or `sse` (network server) | `stdio` |
 | `FINANCIAL_MCP_CONFIG` | Path to a custom `config.yaml` | built-in defaults |

@@ -420,7 +420,8 @@ def get_sec_filings(symbol: str, filing_type: str = "10-K", count: int = 5) -> s
         symbol = normalize_symbol(symbol)
         filings = sec_edgar.get_filings(symbol, filing_type, count)
         if filings is None:
-            return _error("get_sec_filings", f"No filings found for {symbol}")
+            return _error("get_sec_filings",
+                          f"No filings found for {symbol}." + sec_edgar.failure_hint())
         return _json({"symbol": symbol, "filing_type": filing_type, "filings": filings})
     except Exception as e:
         logger.exception("get_sec_filings failed")
@@ -439,7 +440,8 @@ def get_insider_trades(symbol: str, days: int = 90) -> str:
         symbol = normalize_symbol(symbol)
         trades = sec_edgar.get_insider_trades(symbol, days)
         if trades is None:
-            return _error("get_insider_trades", f"No insider trades found for {symbol}")
+            return _error("get_insider_trades",
+                          f"No insider trades found for {symbol}." + sec_edgar.failure_hint())
         return _json({"symbol": symbol, "insider_trades": trades})
     except Exception as e:
         logger.exception("get_insider_trades failed")
@@ -459,7 +461,8 @@ def search_sec_filings(query: str, filing_type: str = "", count: int = 10) -> st
         ft = filing_type.strip() or None
         results = sec_edgar.search_filings(query, filing_type=ft, count=count)
         if results is None:
-            return _error("search_sec_filings", f"No results for '{query}'")
+            return _error("search_sec_filings",
+                          f"No results for '{query}'." + sec_edgar.failure_hint())
         return _json({"query": query, "count": len(results), "filings": results})
     except Exception as e:
         logger.exception("search_sec_filings failed")
@@ -580,9 +583,14 @@ def get_search_trends(keywords: str, timeframe: str = "today 3-m") -> str:
         timeframe: Time range: 'now 7-d', 'today 1-m', 'today 3-m', 'today 12-m', 'today 5-y'.
     """
     try:
-        kw_list = [k.strip() for k in keywords.split(",") if k.strip()][:5]
+        kw_list = [k.strip() for k in keywords.split(",") if k.strip()]
         if not kw_list:
             return _error("get_search_trends", "No keywords provided")
+        if len(kw_list) > 5:
+            return _error("get_search_trends", "Google Trends compares at most 5 keywords")
+        if timeframe not in trends.VALID_TIMEFRAMES:
+            return _error("get_search_trends", "Invalid timeframe. Use one of: "
+                          + ", ".join(sorted(trends.VALID_TIMEFRAMES)))
         data = trends.get_search_interest(kw_list, timeframe)
         if data is None:
             return _error("get_search_trends", "Could not fetch trends data")
@@ -609,7 +617,11 @@ def get_trending_searches(country: str = "united_states") -> str:
 
 @mcp.tool()
 def get_treasury_rates(days: int = 30) -> str:
-    """Get recent US Treasury average interest rates."""
+    """Get US Treasury average interest rates (monthly data).
+
+    Args:
+        days: Include months dated within this many days; the latest month is always included.
+    """
     try:
         data = treasury.get_treasury_rates(days)
         if data is None:
@@ -638,8 +650,8 @@ def get_treasury_auctions(security_type: str = "", days: int = 30) -> str:
     """Get recent Treasury auction results.
 
     Args:
-        security_type: Optional filter (e.g. 'Bill', 'Note', 'Bond', 'TIPS'). Empty for all.
-        days: Look back period.
+        security_type: Optional filter: 'Bill', 'Note', 'Bond', 'TIPS' or 'FRN'. Empty for all.
+        days: Look back this many days; announced upcoming auctions are included.
     """
     try:
         st = security_type.strip() or None
@@ -647,6 +659,8 @@ def get_treasury_auctions(security_type: str = "", days: int = 30) -> str:
         if data is None:
             return _error("get_treasury_auctions", "Could not fetch auctions")
         return _json({"count": len(data), "auctions": data})
+    except ValueError as e:
+        return _error("get_treasury_auctions", str(e))
     except Exception as e:
         logger.exception("get_treasury_auctions failed")
         return _error("get_treasury_auctions", str(e))

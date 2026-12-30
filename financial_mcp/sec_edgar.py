@@ -49,14 +49,30 @@ _RATE_LIMIT_DELAY = 0.1  # seconds between SEC requests
 # Internal helpers
 # ---------------------------------------------------------------------------
 
+_last_status: int | None = None
+
+
+def failure_hint() -> str:
+    """What to tell a caller after SEC refused the request."""
+    if _last_status != 403 or os.environ.get("SEC_USER_AGENT", "").strip():
+        return ""
+    return (
+        " SEC rejected the request as anonymous: set the SEC_USER_AGENT "
+        "environment variable to 'Your Name you@example.com'."
+    )
+
+
 def _sec_get(url: str, *, timeout: int = 15) -> requests.Response | None:
     """Perform a GET request to an SEC endpoint with rate-limit delay.
 
     Returns the Response on success, or None on any failure.
     """
+    global _last_status  # noqa: PLW0603
     try:
         time.sleep(_RATE_LIMIT_DELAY)
+        _last_status = None
         resp = _SESSION.get(url, timeout=timeout)
+        _last_status = resp.status_code if hasattr(resp, "status_code") else None
         resp.raise_for_status()
         return resp
     except Exception:
@@ -138,6 +154,8 @@ def get_filings(
 
     Returns None on failure, or an empty list if no matching filings exist.
     """
+    filing_type = filing_type.strip().upper()
+    count = max(1, count)
     try:
         cik = get_company_cik(symbol)
         if cik is None:
@@ -216,7 +234,7 @@ def get_insider_trades(symbol: str, days: int = 90) -> list[dict] | None:
         primary_docs = recent.get("primaryDocument", [])
 
         cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d")
-        insider_forms = {"3", "4", "5"}
+        insider_forms = {"3", "4", "5", "3/A", "4/A", "5/A"}
 
         results: list[dict] = []
         for i, form in enumerate(forms):
@@ -244,59 +262,6 @@ def get_insider_trades(symbol: str, days: int = 90) -> list[dict] | None:
         return None
 
 
-def get_filing_text(accession_number: str, cik: str) -> str | None:
-    """Fetch and return the text of a filing's primary document (first 5000 chars).
-
-    *cik* should be the zero-padded CIK (as returned by ``get_company_cik``).
-    *accession_number* is the SEC accession number (e.g. ``"0001234567-24-000001"``).
-
-    Returns None on failure.
-    """
-    try:
-        padded_cik = _pad_cik(cik)
-
-        # First, look up the primary document name from the filing index.
-        url = f"https://data.sec.gov/submissions/CIK{padded_cik}.json"
-        resp = _sec_get(url)
-        if resp is None:
-            return None
-
-        data = resp.json()
-        recent = data.get("filings", {}).get("recent", {})
-        accessions = recent.get("accessionNumber", [])
-        primary_docs = recent.get("primaryDocument", [])
-
-        primary_doc = None
-        for i, acc in enumerate(accessions):
-            if acc == accession_number:
-                primary_doc = primary_docs[i] if i < len(primary_docs) else None
-                break
-
-        if not primary_doc:
-            logger.warning(
-                "Primary document not found for accession %s", accession_number
-            )
-            return None
-
-        doc_url = _filing_url(padded_cik, accession_number, primary_doc)
-        doc_resp = _sec_get(doc_url)
-        if doc_resp is None:
-            return None
-
-        text = doc_resp.text
-        if len(text) > 5000:
-            text = text[:5000]
-
-        return text
-    except Exception:
-        logger.exception(
-            "get_filing_text failed for accession=%s cik=%s",
-            accession_number,
-            cik,
-        )
-        return None
-
-
 def search_filings(
     query: str,
     filing_type: str | None = None,
@@ -318,7 +283,7 @@ def search_filings(
         params: dict[str, str] = {"q": query}
 
         if filing_type:
-            params["forms"] = filing_type
+            params["forms"] = filing_type.upper()
 
         if date_from or date_to:
             params["dateRange"] = "custom"
