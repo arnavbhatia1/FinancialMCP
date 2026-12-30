@@ -69,3 +69,24 @@ def test_the_yield_curve_downloads_its_series_together(monkeypatch):
 
     monkeypatch.setattr(fred, "_latest_value", latest)
     assert fred.get_yield_curve()["rates"]["1mo"] == 4.0
+
+
+@pytest.mark.parametrize("query, expected", [
+    ("inflation", "CPIAUCSL"),
+    ("Unemployment Rate", "UNRATE"),
+    ("30 year mortgage", "MORTGAGE30US"),
+    ("jobs", "PAYEMS"),
+    ("fed funds", "FEDFUNDS"),
+    ("DGS10", "DGS10"),
+    ("gdp", "GDPC1"),
+])
+def test_series_can_be_searched_without_a_key(keyless, query, expected):
+    out = json.loads(server.search_fred_series(query))
+    assert expected in [r["series_id"] for r in out["results"][:3]]
+    assert "built-in" in out["source"]
+    assert keyless == []
+
+
+def test_keyless_search_respects_the_limit_and_says_when_nothing_matches(keyless):
+    assert json.loads(server.search_fred_series("rate", limit=2))["count"] == 2
+    assert "FRED_API_KEY" in json.loads(server.search_fred_series("zebra migration"))["error"]

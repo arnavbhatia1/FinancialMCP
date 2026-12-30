@@ -7,7 +7,7 @@ server with **43 tools** for prices, technicals, fundamentals, news, earnings, o
 analyst ratings, SEC filings, macro data, futures positioning, market-regime detection,
 and paper trading — usable by any MCP-compatible LLM or agent (Claude, Cursor, and more).
 
-**No API keys required** (two SEC tools ask for a contact and FRED series search needs a free key, see Optional settings). Data comes from yfinance, SEC EDGAR, CFTC,
+**No API keys required** (two SEC tools ask for a contact, see Optional settings). Data comes from yfinance, SEC EDGAR, CFTC,
 Treasury.gov, and Google Trends.
 
 ---
@@ -217,7 +217,7 @@ Everything works out of the box. These are only if you want to customize:
 
 | Environment variable | What it does | Default |
 |----------------------|--------------|---------|
-| `FRED_API_KEY` | Adds FRED series search, titles and units — [grab a free key](https://fred.stlouisfed.org/docs/api/api_key.html) | unset (FRED data still works) |
+| `FRED_API_KEY` | Searches all of FRED, not just common series, and adds titles and units — [grab a free key](https://fred.stlouisfed.org/docs/api/api_key.html) | unset (FRED data still works) |
 | `SEC_USER_AGENT` | `Your Name you@example.com`; SEC requires a contact for `get_sec_filings` and `get_insider_trades` | project name only |
 | `FINANCIAL_MCP_DB_PATH` | Where paper-trading data is stored | `~/.financial-mcp/financial_mcp.db` |
 | `FINANCIAL_MCP_TRANSPORT` | `stdio` (for AI apps), `streamable-http` or `sse` (network server) | `stdio` |

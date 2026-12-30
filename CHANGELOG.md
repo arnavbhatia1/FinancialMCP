@@ -3,6 +3,12 @@
 All notable changes to **financial-mcp-server** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.16] - 2026-12-29
+
+### Changed
+- `search_fred_series` works without a FRED key, over a built-in list of common
+  series. With a key it still searches all of FRED.
+
 ## [0.1.15] - 2026-12-29
 
 ### Changed

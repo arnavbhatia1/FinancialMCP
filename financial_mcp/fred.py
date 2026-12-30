@@ -16,6 +16,8 @@ from datetime import date, timedelta
 
 import requests
 
+from . import fred_catalog
+
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://api.stlouisfed.org/fred"
@@ -359,11 +361,15 @@ def search_series(query: str, limit: int = 10) -> list[dict] | None:
     -------
     list[dict] | None
         ``[{series_id, title, frequency, units, popularity}]``
-        or the no-key error dict (as a single-element list wrapping the
-        error dict for type consistency), or None on failure.
+        or a single ``{error}`` element, or None on failure. Without a key only
+        a built-in list of common series is searched.
     """
     if not _check_api_key():
-        return [dict(_NO_KEY_ERROR)]
+        found = fred_catalog.search(query, max(1, limit))
+        if found:
+            return found
+        return [{"error": "Not in the built-in list of common series. A free "
+                          "FRED_API_KEY searches all of FRED."}]
 
     try:
         data = _get(

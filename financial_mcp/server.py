@@ -609,7 +609,10 @@ def search_fred_series(query: str, limit: int = 10) -> str:
             return _error("search_fred_series", f"Search failed for '{query}'")
         if results and "error" in results[0]:
             return _error("search_fred_series", results[0]["error"])
-        return _json({"query": query, "count": len(results), "results": results})
+        reply = {"query": query, "count": len(results), "results": results}
+        if not fred._check_api_key():
+            reply["source"] = "built-in list of common series"
+        return _json(reply)
     except Exception as e:
         logger.exception("search_fred_series failed")
         return _error("search_fred_series", str(e))
