@@ -245,7 +245,7 @@ def get_treasury_auctions(
     to a single *security_type* (e.g. ``"Bill"``, ``"Note"``, ``"Bond"``).
 
     Returns a list of dicts with keys: auction_date, security_type,
-    security_term, high_yield, bid_to_cover_ratio, total_accepted.
+    security_term, high_yield, high_discount_rate, bid_to_cover_ratio, total_accepted.
     Returns None on failure or an empty list if no results.
     """
     try:
@@ -272,6 +272,8 @@ def get_treasury_auctions(
                 "security_type": rec.get("security_type", ""),
                 "security_term": rec.get("security_term", ""),
                 "high_yield": _safe_float(rec.get("high_yield")),
+                # Bills are sold at a discount and report this instead.
+                "high_discount_rate": _safe_float(rec.get("high_discnt_rate")),
                 "bid_to_cover_ratio": _safe_float(
                     rec.get("bid_to_cover_ratio")
                 ),

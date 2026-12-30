@@ -92,3 +92,11 @@ def test_sec_search_reports_cik_form_and_document_url(monkeypatch):
     assert row["url"] == (
         "https://www.sec.gov/Archives/edgar/data/1350487/000121465926015552/doc.htm"
     )
+
+
+def test_bill_auctions_carry_the_discount_rate(monkeypatch):
+    record = {"security_type": "Bill", "high_yield": "null", "high_discnt_rate": "4.050000"}
+    monkeypatch.setattr(
+        treasury, "_fiscal_get", lambda url: FakeResponse({"data": [record]})
+    )
+    assert treasury.get_treasury_auctions()[0]["high_discount_rate"] == 4.05
