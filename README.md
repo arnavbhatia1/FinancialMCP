@@ -200,12 +200,14 @@ This is just a reference for what's available.
 | `analyze_portfolio` | Holdings, allocations, performance, and risk summary |
 | `get_holdings` | Current positions with values |
 | `get_trades` | Trade history (filter by status) |
-| `execute_buy` | Buy shares at the current price |
+| `execute_buy` | Buy shares (fractions allowed) at the current price |
 | `execute_sell` | Sell shares at the current price |
 | `run_rebalance` | Score a universe and execute buy/sell signals |
 | `check_risk` | Stress score, scenario drawdowns, concentration |
 
 Paper trades are saved to a local SQLite file (see `FINANCIAL_MCP_DB_PATH` below).
+Cash is in USD and only USD-priced instruments can be traded. Splits and dividends
+are applied as they happen; there are no fees, slippage, taxes or short positions.
 
 ---
 

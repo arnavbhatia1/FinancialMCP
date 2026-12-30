@@ -16,6 +16,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ### Added
 - `list_portfolios` tool; `streamable-http` transport.
+- Fractional shares; any positive starting capital.
+- Splits and dividends are applied to holdings and listed in `get_trades`.
 
 ### Fixed
 - **Paper trading:** a negative buy added cash; concurrent trades could
@@ -28,6 +30,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 - **Sources:** FRED failures logged the API key; "GDP Growth" was the GDP level;
   TIPS auction filter returned nothing.
 - **Server:** one slow tool stalled all others; output could contain `NaN`.
+- **Long-running portfolios:** a split looked like a crash; dividends were
+  never paid; bond funds were stress-tested as stocks; Sharpe treated gaps
+  between snapshots as single days.
+- **Regime:** `HIGH_VOLATILITY` now requires an elevated VIX.
 - CFTC tools could answer for the wrong contract or mix several contracts in
   one signal. Names now match in any case and resolve to a single contract.
 - `search_sec_filings` returned broken links, the file number as `cik`, and an

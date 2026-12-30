@@ -15,6 +15,42 @@ def _not_a_security(symbol: str) -> bool:
     return symbol.startswith("^") or symbol.endswith(("=X", "=F"))
 
 
+def apply_corporate_actions(portfolio_id: str) -> None:
+    """Bring holdings up to date for splits and dividends since last checked.
+
+    Without this a split looks like a crash, and returns miss the dividends
+    that the SPY benchmark includes. Lookup failures leave holdings unchanged
+    to be retried on the next call.
+    """
+    for holding in db.get_holdings(portfolio_id):
+        since = (holding["adjusted_at"] or holding["acquired_at"])[:10]
+        actions = market_data.get_corporate_actions(holding["symbol"], since)
+        if not actions:
+            continue
+
+        shares, cost, cash, entries = holding["shares"], holding["avg_cost_basis"], 0.0, []
+        for index, (day, dividend, split) in enumerate(actions):
+            if split and split > 0:
+                new_shares = round(shares * split, 8)
+                entries.append({
+                    "action": "split", "shares": new_shares - shares, "price": 0.0,
+                    "total_value": 0.0, "reason": f"{split:g}:1 split on {day}",
+                })
+                shares, cost = new_shares, cost / split
+            if dividend and dividend > 0:
+                # Yahoo restates old dividends for later splits; undo that.
+                per_share = dividend
+                for _, _, later in actions[index + 1:]:
+                    per_share *= later or 1.0
+                paid = shares * per_share
+                cash += paid
+                entries.append({
+                    "action": "dividend", "shares": shares, "price": per_share,
+                    "total_value": paid, "reason": f"dividend ex {day}",
+                })
+        db.apply_adjustment(holding, shares, cost, actions[-1][0], cash, entries)
+
+
 class PaperBroker:
     """SQLite-backed paper trading broker.
 
@@ -30,9 +66,10 @@ class PaperBroker:
             raise ValueError(f"Portfolio not found: {portfolio_id}")
 
     def execute_buy(self, symbol: str, shares: int, **record) -> dict:
-        """Buy *shares* of *symbol* at the current market price.
+        """Buy *shares* (fractions allowed) of *symbol* at the current market price.
 
-        *record* may carry ``trigger`` and ``formula_score`` for the trade log.
+        *record* may carry ``trigger`` and ``formula_score`` for the trade log,
+        and ``max_position_value`` / ``min_cash`` limits to enforce.
         """
         return self._execute("buy", symbol, shares, **record)
 
@@ -47,13 +84,15 @@ class PaperBroker:
             return _refused(f"{symbol} is not a tradable security")
 
         count = as_number(shares)
-        if count is None or count <= 0 or not count.is_integer():
-            return _refused(f"shares must be a positive whole number, got {shares}")
-        count = int(count)
+        if count is None or round(count, 8) <= 0:
+            return _refused(f"shares must be a positive number, got {shares}")
+        count = round(count, 8)
 
         price = as_number(market_data.get_current_price(symbol, fresh=True))
         if price is None or price <= 0:
             return _refused(f"Could not fetch price for {symbol}")
+
+        apply_corporate_actions(self.portfolio_id)
 
         profile = None
         if action == "buy":
@@ -77,7 +116,7 @@ class PaperBroker:
             return _refused(str(e))
 
         logger.info(
-            "%s %s x%d @ $%.2f — portfolio %s",
+            "%s %s x%g @ $%.2f — portfolio %s",
             action.upper(), symbol, count, price, self.portfolio_id,
         )
         total_key = "total_cost" if action == "buy" else "total_proceeds"

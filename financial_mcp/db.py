@@ -111,6 +111,11 @@ def init_db() -> None:
                 FOREIGN KEY (portfolio_id) REFERENCES portfolios(portfolio_id)
             );
         """)
+        # Added after 0.1.x databases were created: how far splits and
+        # dividends have been applied to a holding.
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(holdings)")}
+        if "adjusted_at" not in columns:
+            conn.execute("ALTER TABLE holdings ADD COLUMN adjusted_at TEXT")
         conn.commit()
     finally:
         conn.close()
@@ -228,10 +233,14 @@ def apply_trade(
     profile: dict | None = None,
     trigger: str = "agent",
     formula_score: float | None = None,
+    max_position_value: float | None = None,
+    min_cash: float = 0.0,
 ) -> None:
     """Move cash, update the holding and record the trade, all or nothing.
 
-    Raises ValueError when cash or shares are insufficient.
+    *max_position_value* and *min_cash* are limits checked inside the same
+    transaction, so two callers cannot each pass them and both buy.
+    Raises ValueError when cash or shares are insufficient or a limit is hit.
     """
     total = shares * price
     now = _now()
@@ -252,14 +261,20 @@ def apply_trade(
         ).fetchone()
 
         if action == "buy":
-            if cash < total:
+            owned = held["shares"] if held else 0
+            if (max_position_value is not None
+                    and (owned + shares) * price > max_position_value + 0.01):
+                raise ValueError(f"Buy would exceed the position limit for {symbol}")
+            if cash - total < min_cash - 0.01:
+                raise ValueError(f"Buy would breach the minimum cash of ${min_cash:,.2f}")
+            if cash < total - 1e-9:
                 raise ValueError(
                     f"Insufficient cash: need ${total:,.2f} "
                     f"but only ${cash:,.2f} available"
                 )
             cash -= total
             if held:
-                new_shares = held["shares"] + shares
+                new_shares = round(held["shares"] + shares, 8)
                 new_avg = (held["shares"] * held["avg_cost_basis"] + total) / new_shares
                 conn.execute(
                     "UPDATE holdings SET shares = ?, avg_cost_basis = ? "
@@ -270,7 +285,7 @@ def apply_trade(
                 conn.execute(
                     "INSERT INTO holdings (portfolio_id, symbol, shares, "
                     "avg_cost_basis, asset_type, company_name, sector, geography, "
-                    "acquired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "acquired_at, adjusted_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         portfolio_id, symbol, shares, price,
                         profile.get("asset_type") or "stock",
@@ -278,18 +293,19 @@ def apply_trade(
                         profile.get("sector"),
                         profile.get("geography") or "us",
                         now,
+                        now,
                     ),
                 )
         else:
             if held is None:
                 raise ValueError(f"No holding found for {symbol}")
-            if held["shares"] < shares:
+            if held["shares"] < shares - 1e-8:
                 raise ValueError(
                     f"Insufficient shares: trying to sell {shares} "
                     f"but only {held['shares']:g} held"
                 )
             cash += total
-            if held["shares"] == shares:
+            if held["shares"] - shares < 1e-8:
                 conn.execute(
                     "DELETE FROM holdings WHERE portfolio_id = ? AND symbol = ?",
                     (portfolio_id, symbol),
@@ -298,7 +314,7 @@ def apply_trade(
                 conn.execute(
                     "UPDATE holdings SET shares = ? "
                     "WHERE portfolio_id = ? AND symbol = ?",
-                    (held["shares"] - shares, portfolio_id, symbol),
+                    (round(held["shares"] - shares, 8), portfolio_id, symbol),
                 )
 
         conn.execute(
@@ -314,6 +330,47 @@ def apply_trade(
                 formula_score, trigger, now, now,
             ),
         )
+
+
+def apply_adjustment(
+    holding: dict,
+    shares: float,
+    avg_cost_basis: float,
+    adjusted_at: str,
+    cash: float,
+    entries: list[dict],
+) -> None:
+    """Record splits and dividends on a holding, once.
+
+    Does nothing if the holding changed since it was read, so concurrent
+    callers cannot pay the same dividend twice.
+    """
+    key = (holding["portfolio_id"], holding["symbol"])
+    with transaction() as conn:
+        updated = conn.execute(
+            "UPDATE holdings SET shares = ?, avg_cost_basis = ?, adjusted_at = ? "
+            "WHERE portfolio_id = ? AND symbol = ? AND shares = ? "
+            "AND adjusted_at IS ?",
+            (shares, avg_cost_basis, adjusted_at, *key,
+             holding["shares"], holding["adjusted_at"]),
+        )
+        if updated.rowcount != 1:
+            return
+        conn.execute(
+            "UPDATE portfolios SET current_cash = current_cash + ? "
+            "WHERE portfolio_id = ?",
+            (cash, holding["portfolio_id"]),
+        )
+        for entry in entries:
+            conn.execute(
+                "INSERT INTO trades (trade_id, portfolio_id, symbol, action, shares, "
+                "price, total_value, reason, status, trigger, proposed_at, "
+                "executed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'executed', "
+                "'corporate_action', ?, ?)",
+                (str(uuid4()), *key, entry["action"], entry["shares"],
+                 entry["price"], entry["total_value"], entry["reason"],
+                 _now(), _now()),
+            )
 
 
 def get_trades(

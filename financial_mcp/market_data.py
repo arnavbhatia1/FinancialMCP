@@ -20,6 +20,7 @@ _KNOWN_ETFS = {
     "SPY", "QQQ", "IVV", "VOO", "VTI", "VXUS", "BND", "AGG", "GLD", "SLV",
     "TLT", "IEF", "SHY", "VNQ", "SCHD", "VIG", "VYM", "IWM", "DIA", "EFA",
 }
+_BOND_ETFS = {"BND", "AGG", "TLT", "IEF", "SHY", "BNDX"}
 _INTERNATIONAL_ETFS = {"VXUS", "VEA", "VWO", "EFA", "IEFA", "IEMG", "EEM", "BNDX"}
 
 # ── Browser-impersonating session ─────────────────────────────────────────────
@@ -87,6 +88,7 @@ def _download(*args, **kwargs):
 # interaction, so the same .info / history is fetched repeatedly. Caching for a
 # short window slashes call volume — the main driver of rate-limiting.
 _CACHE_TTL = 120  # seconds
+_CACHE_MAX = 2000  # entries; a long-running server sees many symbols
 _cache: dict = {}
 _cache_lock = threading.Lock()
 
@@ -108,6 +110,10 @@ def _cached(key: str, producer):
     # An empty answer is usually a transient failure; retry it next time.
     if not _is_empty(value):
         with _cache_lock:
+            if len(_cache) >= _CACHE_MAX:
+                # Insertion order is close enough to age order.
+                for old in list(_cache)[: len(_cache) - _CACHE_MAX + 1]:
+                    del _cache[old]
             _cache[key] = (now, value)
     return value
 
@@ -203,6 +209,28 @@ def get_current_price(symbol: str, fresh: bool = False) -> float | None:
         return None
 
 
+def get_corporate_actions(symbol: str, since: str) -> list[tuple[str, float, float]]:
+    """(date, dividend per share, split ratio) for events after *since*, oldest first."""
+    try:
+        def fetch():
+            frame = _ticker(symbol).actions
+            rows = [] if frame is None else [
+                (
+                    day.strftime("%Y-%m-%d"),
+                    as_number(row.get("Dividends")) or 0.0,
+                    as_number(row.get("Stock Splits")) or 0.0,
+                )
+                for day, row in frame.iterrows()
+            ]
+            # Wrapped so "no events" is cached too, and not refetched each time.
+            return ("ok", sorted(rows))
+
+        return [a for a in _cached(f"actions:{symbol}", fetch)[1] if a[0] > since]
+    except Exception:
+        logger.exception("get_corporate_actions failed for %s", symbol)
+        return []
+
+
 def get_asset_profile(symbol: str) -> dict:
     """What a symbol is: asset_type, sector, company_name, geography, currency."""
     try:
@@ -219,9 +247,20 @@ def get_asset_profile(symbol: str) -> dict:
     country = info.get("country")
     abroad = symbol in _INTERNATIONAL_ETFS or (country and country != "United States")
 
+    # Funds and crypto have no sector; name the risk class for stress tests.
+    sector = info.get("sector")
+    category = str(info.get("category") or "")
+    if asset_type == "cryptocurrency":
+        sector = "Cryptocurrency"
+    elif asset_type in ("etf", "mutualfund") and (
+        symbol in _BOND_ETFS
+        or any(word in category for word in ("Bond", "Government", "Muni", "Treasury"))
+    ):
+        sector = "Bonds"
+
     return {
         "asset_type": asset_type,
-        "sector": info.get("sector"),
+        "sector": sector,
         "company_name": info.get("longName") or info.get("shortName"),
         "geography": "international" if abroad else "us",
         "currency": info.get("currency"),

@@ -163,6 +163,11 @@ def _error(tool_name: str, msg: str) -> str:
     return _json({"error": msg, "tool": tool_name})
 
 
+def _reply(tool_name: str, data: dict) -> str:
+    """JSON for *data*, naming the tool when a data source reported an error."""
+    return _error(tool_name, data["error"]) if "error" in data else _json(data)
+
+
 def _parse_symbols(symbols: str) -> list[str] | None:
     """Parse a comma-separated symbol string into a cleaned list, or None if empty."""
     return parse_symbols(symbols) or None
@@ -345,7 +350,7 @@ def get_price_history(symbol: str, period: str = "3mo", interval: str = "1d") ->
         data = technicals.get_price_history(symbol, period, interval)
         if data is None:
             return _error("get_price_history", f"No price history for {symbol}")
-        return _json(data)
+        return _reply("get_price_history", data)
     except Exception as e:
         logger.exception("get_price_history failed for %s", symbol)
         return _error("get_price_history", str(e))
@@ -440,7 +445,7 @@ def get_options_snapshot(symbol: str, expiry: str = "") -> str:
         data = company.get_options_snapshot(symbol, expiry.strip())
         if data is None:
             return _error("get_options_snapshot", f"No options data for {symbol}")
-        return _json(data)
+        return _reply("get_options_snapshot", data)
     except Exception as e:
         logger.exception("get_options_snapshot failed for %s", symbol)
         return _error("get_options_snapshot", str(e))
@@ -524,7 +529,7 @@ def get_economic_indicator(series_id: str, limit: int = 100) -> str:
         data = fred.get_series(series_id.upper().strip(), limit=limit)
         if data is None:
             return _error("get_economic_indicator", f"No data for {series_id}")
-        return _json(data)
+        return _reply("get_economic_indicator", data)
     except Exception as e:
         logger.exception("get_economic_indicator failed")
         return _error("get_economic_indicator", str(e))
@@ -537,7 +542,7 @@ def get_yield_curve() -> str:
         data = fred.get_yield_curve()
         if data is None:
             return _error("get_yield_curve", "Could not fetch yield curve")
-        return _json(data)
+        return _reply("get_yield_curve", data)
     except Exception as e:
         logger.exception("get_yield_curve failed")
         return _error("get_yield_curve", str(e))
@@ -550,7 +555,7 @@ def get_economic_snapshot() -> str:
         data = fred.get_economic_snapshot()
         if data is None:
             return _error("get_economic_snapshot", "Could not fetch economic snapshot")
-        return _json(data)
+        return _reply("get_economic_snapshot", data)
     except Exception as e:
         logger.exception("get_economic_snapshot failed")
         return _error("get_economic_snapshot", str(e))
@@ -866,7 +871,7 @@ def create_portfolio(
     """Create a new paper trading portfolio.
 
     Args:
-        starting_capital: Initial cash amount (10000-1000000).
+        starting_capital: Initial cash in USD (any positive amount).
         risk_profile: One of 'conservative', 'moderate', 'aggressive'.
         investment_horizon: One of 'short', 'medium', 'long'.
         name: Optional portfolio name.
@@ -930,7 +935,7 @@ def get_holdings(portfolio_id: str) -> str:
         port = db.get_portfolio(portfolio_id)
         if port is None:
             return _error("get_holdings", f"Portfolio {portfolio_id} not found")
-        holdings = portfolio.value_holdings(db.get_holdings(portfolio_id))
+        holdings = portfolio.current_holdings(portfolio_id)
         return _json({"portfolio_id": portfolio_id, "count": len(holdings), "holdings": holdings})
     except Exception as e:
         logger.exception("get_holdings failed for %s", portfolio_id)
@@ -939,7 +944,7 @@ def get_holdings(portfolio_id: str) -> str:
 
 @_tool
 def get_trades(portfolio_id: str, status: str = "") -> str:
-    """Get trade history for a portfolio, optionally filtered by status.
+    """Get trade history for a portfolio (buys, sells, dividends, splits), optionally filtered by status.
 
     Args:
         portfolio_id: The portfolio ID.
@@ -949,6 +954,7 @@ def get_trades(portfolio_id: str, status: str = "") -> str:
         port = db.get_portfolio(portfolio_id)
         if port is None:
             return _error("get_trades", f"Portfolio {portfolio_id} not found")
+        broker.apply_corporate_actions(portfolio_id)
         status_filter = status.strip() if status.strip() else None
         trades = db.get_trades(portfolio_id, status=status_filter)
         return _json({"portfolio_id": portfolio_id, "count": len(trades), "trades": trades})
@@ -958,17 +964,17 @@ def get_trades(portfolio_id: str, status: str = "") -> str:
 
 
 @_tool
-def execute_buy(portfolio_id: str, symbol: str, shares: int) -> str:
+def execute_buy(portfolio_id: str, symbol: str, shares: float) -> str:
     """Buy shares of a stock/ETF in a portfolio.
 
     Args:
         portfolio_id: The portfolio to trade in.
         symbol: Ticker symbol to buy.
-        shares: Number of whole shares to buy.
+        shares: Number of shares; fractions are allowed (e.g. 0.25).
     """
     try:
         paper = broker.PaperBroker(portfolio_id)
-        result = paper.execute_buy(symbol.upper().strip(), int(shares))
+        result = paper.execute_buy(symbol.upper().strip(), shares)
         return _json(result)
     except ValueError as e:
         return _error("execute_buy", str(e))
@@ -978,17 +984,17 @@ def execute_buy(portfolio_id: str, symbol: str, shares: int) -> str:
 
 
 @_tool
-def execute_sell(portfolio_id: str, symbol: str, shares: int) -> str:
+def execute_sell(portfolio_id: str, symbol: str, shares: float) -> str:
     """Sell shares of a stock/ETF from a portfolio.
 
     Args:
         portfolio_id: The portfolio to trade in.
         symbol: Ticker symbol to sell.
-        shares: Number of whole shares to sell.
+        shares: Number of shares; fractions are allowed.
     """
     try:
         paper = broker.PaperBroker(portfolio_id)
-        result = paper.execute_sell(symbol.upper().strip(), int(shares))
+        result = paper.execute_sell(symbol.upper().strip(), shares)
         return _json(result)
     except ValueError as e:
         return _error("execute_sell", str(e))
@@ -1023,7 +1029,8 @@ def check_risk(portfolio_id: str) -> str:
         if port is None:
             return _error("check_risk", f"Portfolio {portfolio_id} not found")
 
-        holdings_list = portfolio.value_holdings(db.get_holdings(portfolio_id))
+        holdings_list = portfolio.current_holdings(portfolio_id)
+        port = db.get_portfolio(portfolio_id)
         portfolio_value = port["current_cash"] + sum(
             h["current_value"] for h in holdings_list
         )

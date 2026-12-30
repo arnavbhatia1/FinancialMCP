@@ -3,7 +3,7 @@
 import logging
 import math
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from . import broker, db, engine, market_data, risk
 from .utils import as_number, parse_symbols
@@ -16,8 +16,7 @@ logger = logging.getLogger(__name__)
 
 VALID_RISK_PROFILES = {"conservative", "moderate", "aggressive"}
 VALID_HORIZONS = {"short", "medium", "long"}
-MIN_CAPITAL = 10_000.0
-MAX_CAPITAL = 1_000_000.0
+MAX_CAPITAL = 1e12  # beyond this, float cash loses cent precision
 
 _RISK_FREE_DAILY = 0.05 / 252  # 5% annualized, per trading day
 _TRADING_DAYS_PER_YEAR = 252
@@ -44,10 +43,10 @@ def create_portfolio(
     """Create a new portfolio after validating inputs. Returns the portfolio id."""
     risk_profile = risk_profile.strip().lower()
     horizon = horizon.strip().lower()
-    if not (MIN_CAPITAL <= starting_capital <= MAX_CAPITAL):
+    if not 0 < starting_capital <= MAX_CAPITAL:
         raise ValueError(
-            f"starting_capital must be between {MIN_CAPITAL:,.0f} and "
-            f"{MAX_CAPITAL:,.0f}, got {starting_capital:,.2f}"
+            f"starting_capital must be above 0 and at most {MAX_CAPITAL:,.0f}, "
+            f"got {starting_capital}"
         )
     if risk_profile not in VALID_RISK_PROFILES:
         raise ValueError(
@@ -89,16 +88,22 @@ def value_holdings(holdings: list[dict]) -> list[dict]:
     return valued
 
 
+def current_holdings(portfolio_id: str) -> list[dict]:
+    """Holdings after splits and dividends, at live prices."""
+    broker.apply_corporate_actions(portfolio_id)
+    return value_holdings(db.get_holdings(portfolio_id))
+
+
 def get_summary(portfolio_id: str) -> dict | None:
     """Build a full portfolio summary with live-priced holdings and allocations.
 
     Returns None if the portfolio does not exist.
     """
-    portfolio = db.get_portfolio(portfolio_id)
-    if portfolio is None:
+    if db.get_portfolio(portfolio_id) is None:
         return None
 
-    holdings = value_holdings(db.get_holdings(portfolio_id))
+    holdings = current_holdings(portfolio_id)
+    portfolio = db.get_portfolio(portfolio_id)  # after any dividends
     holdings_value = sum(h["current_value"] for h in holdings)
     total_value = portfolio["current_cash"] + holdings_value
 
@@ -151,17 +156,20 @@ def compute_performance(portfolio_id: str, current_value: float | None = None) -
         current_value = get_summary(portfolio_id)["total_value"]
 
     starting_capital = portfolio["starting_capital"]
-    values = [starting_capital]
-    values += [s["total_value"] for s in _earlier_snapshots(portfolio_id)]
-    values.append(current_value)
+    earlier = _earlier_snapshots(portfolio_id)
+    values = [starting_capital, *(s["total_value"] for s in earlier), current_value]
+    dates = [portfolio["created_at"][:10], *(s["snapshot_date"] for s in earlier), _today()]
+    gaps = [_sessions_between(a, b) for a, b in zip(dates, dates[1:])]
 
     cumulative_return = current_value / starting_capital - 1 if starting_capital else 0.0
     daily_return = current_value / values[-2] - 1 if values[-2] else 0.0
-    sharpe = _compute_sharpe(values)
+    sharpe = _compute_sharpe(values, gaps)
 
     return {
         "cumulative_return": round(cumulative_return, 4),
         "daily_return": round(daily_return, 4),
+        # Snapshots are not necessarily daily; this is what it is measured from.
+        "daily_return_since": dates[-2],
         "benchmark_return": round(
             _compute_benchmark_return(portfolio["created_at"][:10]), 4
         ),
@@ -227,10 +235,11 @@ def rebalance(
     executed: list[dict] = []
     failed: list[dict] = []
 
-    def _trade(action: str, scored: dict, shares: int) -> None:
+    def _trade(action: str, scored: dict, shares: float, **limits) -> None:
         method = paper.execute_buy if action == "buy" else paper.execute_sell
         result = method(
-            scored["symbol"], shares, trigger=trigger, formula_score=scored["score"]
+            scored["symbol"], shares, trigger=trigger,
+            formula_score=scored["score"], **limits,
         )
         (executed if result["success"] else failed).append({
             "action": action, "symbol": scored["symbol"],
@@ -238,7 +247,7 @@ def rebalance(
         })
 
     for sell in sells:
-        _trade("sell", sell, int(held[sell["symbol"]]["shares"]))
+        _trade("sell", sell, held[sell["symbol"]]["shares"])
 
     after_sells = get_summary(portfolio_id)
     cash = after_sells["portfolio"]["current_cash"]
@@ -261,7 +270,10 @@ def rebalance(
             })
             continue
         if int(allocation / price) > 0:
-            _trade("buy", buy, int(allocation / price))
+            _trade(
+                "buy", buy, int(allocation / price),
+                max_position_value=total * max_position, min_cash=total * min_cash,
+            )
 
     snapshot = take_snapshot(portfolio_id)
     db.update_portfolio(portfolio_id, last_rebalanced_at=snapshot["snapshot_date"])
@@ -315,28 +327,40 @@ def _compute_benchmark_return(start_date: str) -> float:
         return 0.0
 
 
-def _compute_sharpe(values: list[float]) -> float | None:
-    """Annualized Sharpe ratio, or None with too little history."""
-    daily_returns = [
-        values[i] / values[i - 1] - 1
+def _sessions_between(start: str, end: str) -> int:
+    """Weekdays from *start* to *end*, at least 1."""
+    day = date.fromisoformat(start)
+    last = date.fromisoformat(end)
+    count = 0
+    while day < last:
+        day += timedelta(days=1)
+        count += day.weekday() < 5
+    return max(count, 1)
+
+
+def _compute_sharpe(values: list[float], gaps: list[int] | None = None) -> float | None:
+    """Annualized Sharpe ratio, or None with too little history.
+
+    *gaps* holds the trading days between consecutive values, so that a return
+    earned over a week is not treated as one day's.
+    """
+    gaps = gaps or [1] * (len(values) - 1)
+    steps = [
+        (values[i] / values[i - 1] - 1, gaps[i - 1])
         for i in range(1, len(values))
         if values[i - 1]
     ]
-
-    if len(daily_returns) < _MIN_SHARPE_DAYS:
+    if len(steps) < _MIN_SHARPE_DAYS:
         return None
 
-    mean_return = sum(daily_returns) / len(daily_returns)
-    excess_returns = [r - _RISK_FREE_DAILY for r in daily_returns]
-    mean_excess = sum(excess_returns) / len(excess_returns)
-
-    variance = sum((r - mean_return) ** 2 for r in daily_returns) / (len(daily_returns) - 1)
+    mean_daily = sum(r for r, _ in steps) / sum(n for _, n in steps)
+    variance = sum((r - mean_daily * n) ** 2 / n for r, n in steps) / (len(steps) - 1)
     std_dev = math.sqrt(variance)
 
     if std_dev == 0:
         return 0.0
 
-    return (mean_excess / std_dev) * math.sqrt(_TRADING_DAYS_PER_YEAR)
+    return (mean_daily - _RISK_FREE_DAILY) / std_dev * math.sqrt(_TRADING_DAYS_PER_YEAR)
 
 
 def _compute_max_drawdown(values: list[float]) -> float:

@@ -58,21 +58,23 @@ _RECOMMENDATIONS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 
 
-def _classify_regime(score: int, crash_signal: int) -> str:
-    """Map a composite score to a regime label.
+def _classify_regime(score: int, crash_signal: int, volatility_signal: int) -> str:
+    """Map the composite score to a regime label.
 
-    If the crash signal was triggered (<= -3), the regime is always CRASH
-    regardless of the total score.
+    A triggered crash signal always means CRASH. HIGH_VOLATILITY is only used
+    when VIX itself is elevated; a weak market with a calm VIX is BEAR.
     """
     if crash_signal <= -3:
         return REGIME_CRASH
     if score >= 3:
         return REGIME_BULL
-    if score >= -1:
-        return REGIME_SIDEWAYS
-    if score >= -3:
+    if score < -3:
+        return REGIME_BEAR
+    if volatility_signal < 0 and score <= 0:
         return REGIME_HIGH_VOLATILITY
-    return REGIME_BEAR
+    if score <= -2:
+        return REGIME_BEAR
+    return REGIME_SIDEWAYS
 
 
 def _window(days: int) -> dict:
@@ -228,7 +230,7 @@ def detect_regime() -> dict | None:
             + signals["breadth"]
             + signals["crash_signal"]
         )
-        regime = _classify_regime(score, signals["crash_signal"])
+        regime = _classify_regime(score, signals["crash_signal"], signals["volatility"])
 
         return {
             "regime": regime,
@@ -304,7 +306,7 @@ def get_regime_history(months: int = 12) -> list[dict] | None:
                 + signals["breadth"]
                 + signals["crash_signal"]
             )
-            regime = _classify_regime(score, signals["crash_signal"])
+            regime = _classify_regime(score, signals["crash_signal"], signals["volatility"])
 
             results.append({
                 "month": month_key,

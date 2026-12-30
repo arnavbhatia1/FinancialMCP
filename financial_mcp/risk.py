@@ -20,6 +20,10 @@ SECTOR_SENSITIVITY: dict[str, dict[str, float]] = {
     "Real Estate":            {"2008": 0.60, "2020": 0.25, "2022": 0.28},
     "Communication Services": {"2008": 0.40, "2020": 0.20, "2022": 0.38},
     "Basic Materials":        {"2008": 0.48, "2020": 0.30, "2022": 0.15},
+    # Not equity sectors; rough figures. Crypto did not exist in 2008, so that
+    # scenario assumes it would have fallen at least as hard as later.
+    "Bonds":                  {"2008": -0.05, "2020": 0.03, "2022": 0.13},
+    "Cryptocurrency":         {"2008": 0.75, "2020": 0.50, "2022": 0.65},
 }
 
 _DEFAULT_SENSITIVITY: dict[str, float] = {"2008": 0.50, "2020": 0.30, "2022": 0.20}

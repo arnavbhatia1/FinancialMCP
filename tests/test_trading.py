@@ -28,6 +28,7 @@ def isolated(tmp_path, monkeypatch):
             "geography": "us", "currency": "USD",
         },
     )
+    monkeypatch.setattr(market_data, "get_corporate_actions", lambda s, since: [])
     monkeypatch.setattr(portfolio, "_compute_benchmark_return", lambda *a: 0.0)
     yield prices
     db.set_db_path(previous)
@@ -41,9 +42,9 @@ def _cash(pid):
     return db.get_portfolio(pid)["current_cash"]
 
 
-@pytest.mark.parametrize("shares", [0, -5, 1.5, float("nan")])
+@pytest.mark.parametrize("shares", [0, -5, 1e-12, float("nan")])
 @pytest.mark.parametrize("side", ["execute_buy", "execute_sell"])
-def test_trades_need_a_positive_whole_number_of_shares(side, shares):
+def test_trades_need_a_positive_number_of_shares(side, shares):
     pid = _new()
     broker.PaperBroker(pid).execute_buy("AAA", 10)
     before = (_cash(pid), db.get_holdings(pid)[0]["shares"])
