@@ -17,6 +17,12 @@ logger = logging.getLogger(__name__)
 _BASE_URL = "https://publicreporting.cftc.gov/resource/jun7-fc8e.json"
 _REQUEST_TIMEOUT = 30
 
+# Common names whose benchmark contract is listed under a different name.
+_MARKET_CODES = {
+    "CRUDE OIL": "067651",    # WTI-PHYSICAL, NYMEX
+    "NATURAL GAS": "023651",  # Henry Hub, NYMEX
+}
+
 # Field mapping from the Socrata JSON response to our output keys.
 _POSITION_FIELD_MAP = {
     "noncomm_positions_long_all": "non_commercial_long",
@@ -31,9 +37,8 @@ _POSITION_FIELD_MAP = {
 def get_positioning(market_name: str, limit: int = 10) -> dict | None:
     """Return recent COT positioning data for *market_name*.
 
-    Queries the CFTC legacy futures-only report for rows whose
-    ``market_and_exchange_names`` contains *market_name* (case-insensitive
-    on the server side because SoQL ``like`` is case-insensitive).
+    *market_name* is matched case-insensitively and resolved to a single
+    contract (see ``_resolve_contract``), so every report is the same market.
 
     Returns::
 
@@ -59,10 +64,13 @@ def get_positioning(market_name: str, limit: int = 10) -> dict | None:
     Returns None on any failure.
     """
     try:
+        code = _resolve_contract(market_name)
+        if code is None:
+            logger.info("No COT data found for market '%s'", market_name)
+            return None
+
         params = {
-            "$where": (
-                f"market_and_exchange_names like '%{market_name}%'"
-            ),
+            "$where": f"cftc_contract_market_code='{code}'",
             "$order": "report_date_as_yyyy_mm_dd DESC",
             "$limit": limit,
         }
@@ -197,6 +205,42 @@ def list_markets(query: str | None = None) -> list[str]:
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+
+def _resolve_contract(market_name: str) -> str | None:
+    """Return the CFTC contract code that *market_name* most plausibly means.
+
+    Among matches in the latest report, a contract named exactly as asked
+    ("GOLD - <exchange>") wins; otherwise the largest open interest does.
+    """
+    query = market_name.strip().upper()
+    if query in _MARKET_CODES:
+        return _MARKET_CODES[query]
+
+    escaped = query.replace("'", "''")
+    resp = requests.get(
+        _BASE_URL,
+        params={
+            "$where": f"upper(market_and_exchange_names) like '%{escaped}%'",
+            "$order": "report_date_as_yyyy_mm_dd DESC",
+            "$limit": 500,
+        },
+        timeout=_REQUEST_TIMEOUT,
+    )
+    resp.raise_for_status()
+    rows = resp.json()
+    if not rows:
+        return None
+
+    latest = rows[0]["report_date_as_yyyy_mm_dd"]
+    best = max(
+        (r for r in rows if r["report_date_as_yyyy_mm_dd"] == latest),
+        key=lambda r: (
+            r["market_and_exchange_names"].upper().startswith(f"{query} - "),
+            _safe_int(r.get("open_interest_all")),
+        ),
+    )
+    return best["cftc_contract_market_code"]
 
 
 def _safe_int(value) -> int:
