@@ -502,6 +502,8 @@ def search_fred_series(query: str, limit: int = 10) -> str:
         results = fred.search_series(query, limit=limit)
         if results is None:
             return _error("search_fred_series", f"Search failed for '{query}'")
+        if results and "error" in results[0]:
+            return _error("search_fred_series", results[0]["error"])
         return _json({"query": query, "count": len(results), "results": results})
     except Exception as e:
         logger.exception("search_fred_series failed")

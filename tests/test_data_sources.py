@@ -119,3 +119,10 @@ def test_trending_searches_reads_the_rss_feed(monkeypatch):
 
     assert trends.get_trending_searches("united_kingdom") == ["first term", "second term"]
     assert seen == {"geo": "GB"}
+
+
+def test_fred_search_without_key_is_an_error(monkeypatch):
+    monkeypatch.setattr(fred, "_check_api_key", lambda: False)
+    payload = json.loads(server.search_fred_series("inflation"))
+    assert "FRED_API_KEY" in payload["error"]
+    assert "results" not in payload
