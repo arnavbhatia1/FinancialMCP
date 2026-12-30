@@ -10,6 +10,9 @@ on:
       - "LICENSE"
       - "tasks/**"
 
+# One release at a time, so two quick pushes cannot claim the same version.
+concurrency: publish
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -50,15 +53,20 @@ jobs:
           echo "tag=$NEXT" >> $GITHUB_OUTPUT
           echo "Next version: $NEXT"
 
-      - name: Create tag
-        run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git tag ${{ steps.version.outputs.tag }}
-          git push origin ${{ steps.version.outputs.tag }}
-
+      # Tag locally so the build gets its version; push only once it has started.
       - name: Build package
-        run: python -m build
+        run: |
+          git tag ${{ steps.version.outputs.tag }}
+          python -m build
+
+      - name: Install the built wheel fresh and start it
+        run: |
+          python -m venv /tmp/wheel
+          /tmp/wheel/bin/pip install dist/*.whl
+          /tmp/wheel/bin/python scripts/smoke_test.py /tmp/wheel/bin/financial-mcp
+
+      - name: Push tag
+        run: git push origin ${{ steps.version.outputs.tag }}
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
