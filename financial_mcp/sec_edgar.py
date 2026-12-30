@@ -24,13 +24,13 @@ logger = logging.getLogger(__name__)
 # Module-level state
 # ---------------------------------------------------------------------------
 
-# SEC refuses agents containing a URL. Without a contact, full-text search and
-# submissions work; the ticker list on www.sec.gov does not.
-_DEFAULT_USER_AGENT = "financial-mcp-server research-client"
+# SEC requires a contact address and refuses agents containing a URL. This is the
+# project's own mailbox, never a person's, so users have nothing to configure.
+_DEFAULT_USER_AGENT = "financial-mcp-server greatestfinancialmcp@gmail.com"
 
 
 def _user_agent() -> str:
-    """SEC asks callers to identify themselves; operators set SEC_USER_AGENT."""
+    """The project's identity, unless an operator sets SEC_USER_AGENT."""
     return os.environ.get("SEC_USER_AGENT", "").strip() or _DEFAULT_USER_AGENT
 
 
@@ -58,7 +58,7 @@ def failure_hint() -> str:
     if getattr(_local, "status", None) != 403 or os.environ.get("SEC_USER_AGENT", "").strip():
         return ""
     return (
-        " SEC rejected the request as anonymous: set the SEC_USER_AGENT "
+        " SEC refused the project's shared identity: set the SEC_USER_AGENT "
         "environment variable to 'Your Name you@example.com'."
     )
 

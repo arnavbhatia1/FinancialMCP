@@ -7,7 +7,6 @@ and a tool quietly returns empty data (e.g. the Treasury field/endpoint bugs
 fixed in v0.1.8).
 """
 
-import os
 
 import pytest
 
@@ -45,10 +44,6 @@ def test_detect_regime_returns_classification():
     }
 
 
-@pytest.mark.skipif(
-    not os.environ.get("SEC_USER_AGENT"),
-    reason="SEC rejects anonymous clients; set SEC_USER_AGENT",
-)
 def test_sec_filings_live():
     filings = sec_edgar.get_filings("AAPL", "10-K", 1)
     assert filings, "SEC EDGAR returned no filings"
