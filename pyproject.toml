@@ -21,7 +21,7 @@ classifiers = [
     "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
-    "mcp[cli]>=1.0.0",
+    "mcp[cli]>=1.0.0,<2",
     "yfinance>=0.2.40",
     "curl_cffi>=0.7.0",
     "pyyaml>=6.0",

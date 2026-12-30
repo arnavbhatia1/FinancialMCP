@@ -3,6 +3,12 @@
 All notable changes to **financial-mcp-server** are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.1.13] - 2026-12-29
+
+### Fixed
+- Server crashed on startup on fresh installs: `mcp` 2.0 removed
+  `mcp.server.fastmcp`. The dependency is now pinned to `mcp[cli]>=1.0.0,<2`.
+
 ## [0.1.12] - 2026-06-10
 
 ### Added
