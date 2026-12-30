@@ -18,6 +18,7 @@ if _root not in sys.path:
 from financial_mcp import market_data, engine, db, broker, portfolio, risk
 from financial_mcp import sec_edgar, fred, cftc, trends, treasury, regime, anomaly
 from financial_mcp import technicals, company
+from financial_mcp.utils import as_number, normalize_symbol, parse_symbols
 
 logger = logging.getLogger(__name__)
 
@@ -123,9 +124,25 @@ def _error(tool_name: str, msg: str) -> str:
 
 def _parse_symbols(symbols: str) -> list[str] | None:
     """Parse a comma-separated symbol string into a cleaned list, or None if empty."""
-    if not symbols.strip():
+    return parse_symbols(symbols) or None
+
+
+def _parse_sentiment(sentiment: str) -> float | None:
+    """Accept '75' or '{"score": 75}'; None when empty."""
+    if not sentiment.strip():
         return None
-    return [s.strip().upper() for s in symbols.split(",") if s.strip()]
+    try:
+        value = json.loads(sentiment)
+    except json.JSONDecodeError:
+        value = None
+    if isinstance(value, dict):
+        value = value.get("score")
+    number = None if isinstance(value, bool) else as_number(value)
+    if number is None or not 0 <= number <= 100:
+        raise ValueError(
+            'sentiment must be a number from 0 to 100, or JSON like {"score": 75}'
+        )
+    return number
 
 
 # ── Analysis & Scoring Tools ─────────────────────────────────────────────────
@@ -134,7 +151,7 @@ def _parse_symbols(symbols: str) -> list[str] | None:
 def analyze_ticker(symbol: str) -> str:
     """Full analysis of a ticker: fundamentals, momentum, and composite score."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         fundamentals = market_data.get_fundamentals(symbol)
         momentum = market_data.get_momentum_signals(symbol)
         price = market_data.get_current_price(symbol)
@@ -183,7 +200,12 @@ def scan_universe(symbols: str) -> str:
             symbols=symbol_list,
             config=_config,
         )
-        return _json({"count": len(scores), "scores": scores})
+        scored = {s["symbol"] for s in scores}
+        return _json({
+            "count": len(scores),
+            "scores": scores,
+            "unavailable": [s for s in symbol_list if s not in scored],
+        })
     except Exception as e:
         logger.exception("scan_universe failed")
         return _error("scan_universe", str(e))
@@ -193,7 +215,7 @@ def scan_universe(symbols: str) -> str:
 def get_fundamentals(symbol: str) -> str:
     """Get fundamental metrics for a ticker: PE, EV/EBITDA, P/B, dividend yield, market cap, sector."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = market_data.get_fundamentals(symbol)
         if data is None:
             return _error("get_fundamentals", f"No fundamentals for {symbol}")
@@ -205,9 +227,9 @@ def get_fundamentals(symbol: str) -> str:
 
 @mcp.tool()
 def get_momentum(symbol: str) -> str:
-    """Get momentum signals: 30d/90d price momentum, volatility, relative strength, max drawdown."""
+    """Get momentum signals: 30/90-bar price momentum, volatility, relative strength (excess return vs SPY), max drawdown."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = market_data.get_momentum_signals(symbol)
         if data is None:
             return _error("get_momentum", f"No momentum data for {symbol}")
@@ -221,7 +243,7 @@ def get_momentum(symbol: str) -> str:
 def get_price(symbol: str) -> str:
     """Get the current price for a ticker symbol."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         price = market_data.get_current_price(symbol)
         if price is None:
             return _error("get_price", f"No price data for {symbol}")
@@ -237,19 +259,19 @@ def score_ticker(symbol: str, sentiment: str = "") -> str:
 
     Args:
         symbol: Ticker symbol.
-        sentiment: Optional JSON dict with sentiment data (e.g. '{"score": 75}').
+        sentiment: Optional 0-100 sentiment, as a number or JSON ('{"score": 75}').
     """
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         fundamentals = market_data.get_fundamentals(symbol)
         momentum = market_data.get_momentum_signals(symbol)
         batch = market_data.get_batch_fundamentals([symbol])
         sector_medians = market_data.get_sector_medians(batch)
         all_momentum = [momentum] if momentum else []
 
-        sentiment_data = None
-        if sentiment.strip():
-            sentiment_data = json.loads(sentiment)
+        sentiment_score = _parse_sentiment(sentiment)
+        if fundamentals is None and momentum is None:
+            return _error("score_ticker", f"No data available for {symbol}")
 
         result = engine.score_ticker(
             symbol=symbol,
@@ -258,7 +280,7 @@ def score_ticker(symbol: str, sentiment: str = "") -> str:
             all_momentum=all_momentum,
             sector_medians=sector_medians,
             config=_config,
-            sentiment=sentiment_data,
+            sentiment=sentiment_score,
         )
         return _json(result)
     except Exception as e:
@@ -278,7 +300,7 @@ def get_price_history(symbol: str, period: str = "3mo", interval: str = "1d") ->
         interval: One of 1m, 5m, 15m, 30m, 1h, 1d, 1wk, 1mo (intraday intervals only work for short periods).
     """
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = technicals.get_price_history(symbol, period, interval)
         if data is None:
             return _error("get_price_history", f"No price history for {symbol}")
@@ -292,7 +314,7 @@ def get_price_history(symbol: str, period: str = "3mo", interval: str = "1d") ->
 def get_technical_indicators(symbol: str) -> str:
     """Get technical indicators for a ticker: RSI, MACD, SMAs (20/50/200), Bollinger Bands, ATR, 52-week levels, volume ratio — plus a plain-English summary of the signals."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = technicals.get_technical_indicators(symbol)
         if data is None:
             return _error("get_technical_indicators", f"Not enough history for {symbol}")
@@ -326,7 +348,7 @@ def get_ticker_news(symbol: str, count: int = 10) -> str:
         count: Max headlines to return.
     """
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = company.get_ticker_news(symbol, count)
         if data is None:
             return _error("get_ticker_news", f"Could not fetch news for {symbol}")
@@ -340,7 +362,7 @@ def get_ticker_news(symbol: str, count: int = 10) -> str:
 def get_earnings_info(symbol: str) -> str:
     """Get earnings data for a ticker: next earnings date, EPS estimate, and recent quarters' estimate vs actual with surprise %. Critical before holding through an earnings event."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = company.get_earnings_info(symbol)
         if data is None:
             return _error("get_earnings_info", f"No earnings data for {symbol}")
@@ -354,7 +376,7 @@ def get_earnings_info(symbol: str) -> str:
 def get_analyst_ratings(symbol: str) -> str:
     """Get analyst price targets (mean/high/low), upside vs current price, consensus recommendation, and the monthly recommendation trend."""
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = company.get_analyst_ratings(symbol)
         if data is None:
             return _error("get_analyst_ratings", f"No analyst data for {symbol}")
@@ -373,7 +395,7 @@ def get_options_snapshot(symbol: str, expiry: str = "") -> str:
         expiry: Optional expiry date (YYYY-MM-DD). Defaults to the nearest expiry.
     """
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         data = company.get_options_snapshot(symbol, expiry.strip())
         if data is None:
             return _error("get_options_snapshot", f"No options data for {symbol}")
@@ -395,7 +417,7 @@ def get_sec_filings(symbol: str, filing_type: str = "10-K", count: int = 5) -> s
         count: Number of filings to return.
     """
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         filings = sec_edgar.get_filings(symbol, filing_type, count)
         if filings is None:
             return _error("get_sec_filings", f"No filings found for {symbol}")
@@ -414,7 +436,7 @@ def get_insider_trades(symbol: str, days: int = 90) -> str:
         days: Look back this many days.
     """
     try:
-        symbol = symbol.upper().strip()
+        symbol = normalize_symbol(symbol)
         trades = sec_edgar.get_insider_trades(symbol, days)
         if trades is None:
             return _error("get_insider_trades", f"No insider trades found for {symbol}")

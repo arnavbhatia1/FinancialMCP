@@ -29,6 +29,23 @@ _WEIGHTS_WITH_SENTIMENT = {
     "sentiment": 0.25,
 }
 
+# A comparison with fewer peers than this says nothing, so absolute ranges are
+# used instead (a ticker ranked only against itself is always average).
+_MIN_PEERS = 3
+
+# (worst-to-best) ranges used when there is no peer group.
+_ABSOLUTE_MOMENTUM = {
+    "price_momentum_30d": (-0.15, 0.15),
+    "price_momentum_90d": (-0.30, 0.30),
+    "relative_strength": (-0.20, 0.20),
+    "volatility": (0.10, 0.70),
+}
+_ABSOLUTE_MULTIPLES = {
+    "pe_ratio": (8.0, 50.0),
+    "ev_to_ebitda": (5.0, 30.0),
+    "price_to_book": (1.0, 12.0),
+}
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -90,13 +107,18 @@ def compute_valuation_composite(
         "ev_to_ebitda": sector_data.get("median_ev_ebitda"),
         "price_to_book": None,  # no sector median available
     }
+    peers = sector_data.get("count", _MIN_PEERS)
     for key in ("pe_ratio", "ev_to_ebitda", "price_to_book"):
         value = fundamentals.get(key)
-        med = median_map.get(key)
-        if value is None or med is None or med == 0:
+        if value is None:
             continue
-        ratio = value / med
-        scores[key] = 100.0 * (1.0 - normalize(ratio, 0.5, 2.0))
+        med = median_map.get(key)
+        if value <= 0:  # losses or negative equity: not a bargain
+            scores[key] = 0.0
+        elif med and med > 0 and peers >= _MIN_PEERS:
+            scores[key] = 100.0 * (1.0 - normalize(value / med, 0.5, 2.0))
+        else:
+            scores[key] = 100.0 * (1.0 - normalize(value, *_ABSOLUTE_MULTIPLES[key]))
 
     # -- Dividend yield: higher is better ------------------------------------
     div_yield = fundamentals.get("dividend_yield")
@@ -144,17 +166,17 @@ def compute_momentum_composite(
 
     scores: dict[str, float] = {}
 
-    for key in ("price_momentum_30d", "price_momentum_90d", "relative_strength"):
+    for key, (low, high) in _ABSOLUTE_MOMENTUM.items():
         value = momentum.get(key)
         if value is None:
             continue
-        ref = [m.get(key) for m in all_momentum if m.get(key) is not None]
-        scores[key] = percentile_rank(value, ref)
-
-    vol = momentum.get("volatility")
-    if vol is not None:
-        ref = [m.get("volatility") for m in all_momentum if m.get("volatility") is not None]
-        scores["volatility"] = 100.0 - percentile_rank(vol, ref)
+        ref = [m[key] for m in all_momentum if m.get(key) is not None]
+        if len(ref) >= _MIN_PEERS:
+            score = percentile_rank(value, ref)
+        else:
+            score = 100.0 * normalize(value, low, high)
+        # Lower volatility is better.
+        scores[key] = 100.0 - score if key == "volatility" else score
 
     if not scores:
         return None
@@ -392,6 +414,9 @@ def score_universe(
 
     results: list[dict] = []
     for sym in symbols:
+        # No data at all means "unknown", which must not look like a neutral 50.
+        if not batch_fundamentals.get(sym) and momentum_by_symbol.get(sym) is None:
+            continue
         try:
             result = score_ticker(
                 symbol=sym,

@@ -81,6 +81,13 @@ _cache: dict = {}
 _cache_lock = threading.Lock()
 
 
+def _is_empty(value) -> bool:
+    if value is None:
+        return True
+    empty = getattr(value, "empty", None)  # DataFrame
+    return bool(empty) if empty is not None else not value
+
+
 def _cached(key: str, producer):
     now = time.time()
     with _cache_lock:
@@ -88,8 +95,10 @@ def _cached(key: str, producer):
         if hit is not None and now - hit[0] < _CACHE_TTL:
             return hit[1]
     value = producer()
-    with _cache_lock:
-        _cache[key] = (now, value)
+    # An empty answer is usually a transient failure; retry it next time.
+    if not _is_empty(value):
+        with _cache_lock:
+            _cache[key] = (now, value)
     return value
 
 
@@ -145,6 +154,10 @@ def get_fundamentals(symbol: str) -> dict | None:
             out_key: info.get(yf_key)
             for yf_key, out_key in _FUNDAMENTALS_FIELD_MAP.items()
         }
+
+        for key in ("pe_ratio", "ev_to_ebitda", "price_to_book",
+                    "dividend_yield", "market_cap"):
+            result[key] = as_number(result[key])
 
         # If every value came back None the ticker is likely invalid.
         if all(v is None for v in result.values()):
@@ -210,26 +223,25 @@ def get_momentum_signals(symbol: str) -> dict | None:
 
     Uses 6 months of daily history.  Returns a dict with keys:
     price_momentum_30d, price_momentum_90d, volatility,
-    relative_strength, max_drawdown.
+    relative_strength (90-bar return minus SPY's), max_drawdown.
     """
     try:
         hist = _history(symbol, "6mo")
         if hist is None or hist.empty or len(hist) < 30:
             return None
 
-        closes = hist["Close"]
+        closes = hist["Close"].dropna()
         current = closes.iloc[-1]
 
         # -- momentum ----------------------------------------------------------
-        price_30d_ago = closes.iloc[-30] if len(closes) >= 30 else None
-        price_90d_ago = closes.iloc[-90] if len(closes) >= 90 else None
+        def _return_over(series, bars: int):
+            # A price *bars* sessions ago needs bars + 1 observations.
+            if len(series) <= bars:
+                return None
+            return float(series.iloc[-1] / series.iloc[-(bars + 1)] - 1)
 
-        momentum_30d = (
-            (current / price_30d_ago - 1) if price_30d_ago is not None else None
-        )
-        momentum_90d = (
-            (current / price_90d_ago - 1) if price_90d_ago is not None else None
-        )
+        momentum_30d = _return_over(closes, 30)
+        momentum_90d = _return_over(closes, 90)
 
         # -- volatility (annualised 30-day rolling std of daily returns) -------
         daily_returns = closes.pct_change().dropna()
@@ -240,15 +252,14 @@ def get_momentum_signals(symbol: str) -> dict | None:
             else None
         )
 
-        # -- relative strength vs SPY -----------------------------------------
+        # -- relative strength: 90-bar return in excess of SPY's --------------
         relative_strength = None
         if momentum_90d is not None:
             try:
                 spy_hist = _history("SPY", "6mo")
-                if spy_hist is not None and not spy_hist.empty and len(spy_hist) >= 90:
-                    spy_return = spy_hist["Close"].iloc[-1] / spy_hist["Close"].iloc[-90] - 1
-                    if spy_return != 0:
-                        relative_strength = momentum_90d / spy_return
+                spy_return = _return_over(spy_hist["Close"].dropna(), 90)
+                if spy_return is not None:
+                    relative_strength = momentum_90d - spy_return
             except Exception:
                 logger.debug("SPY fetch failed; relative_strength will be None")
 
@@ -340,15 +351,16 @@ def get_sector_medians(batch_fundamentals: dict[str, dict]) -> dict[str, dict]:
             continue
         sector_groups.setdefault(sector, []).append(data)
 
+    def _median(entries, key):
+        values = [e[key] for e in entries if (e.get(key) or 0) > 0]
+        return safe_round(median(values)) if values else None
+
     result: dict[str, dict] = {}
     for sector, entries in sector_groups.items():
-        pe_values = [e["pe_ratio"] for e in entries if e.get("pe_ratio") is not None]
-        ev_values = [
-            e["ev_to_ebitda"] for e in entries if e.get("ev_to_ebitda") is not None
-        ]
         result[sector] = {
-            "median_pe": safe_round(median(pe_values)) if pe_values else None,
-            "median_ev_ebitda": safe_round(median(ev_values)) if ev_values else None,
+            "median_pe": _median(entries, "pe_ratio"),
+            "median_ev_ebitda": _median(entries, "ev_to_ebitda"),
+            "count": len(entries),
         }
     return result
 
