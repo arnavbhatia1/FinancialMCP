@@ -9,6 +9,9 @@ inserted before each API hit.
 
 import logging
 import time
+import xml.etree.ElementTree as ET
+
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +37,20 @@ _VALID_RESOLUTIONS = frozenset({"COUNTRY", "REGION", "CITY", "DMA"})
 _MAX_KEYWORDS = 5
 
 _API_DELAY_SECONDS = 1
+
+_TRENDING_RSS = "https://trends.google.com/trending/rss"
+
+_GEO_CODES = {
+    "united_states": "US",
+    "united_kingdom": "GB",
+    "canada": "CA",
+    "australia": "AU",
+    "india": "IN",
+    "germany": "DE",
+    "france": "FR",
+    "japan": "JP",
+    "brazil": "BR",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -118,23 +135,17 @@ def get_search_interest(
 def get_trending_searches(country: str = "united_states") -> list[str] | None:
     """Return currently trending search terms for *country*, or None on failure.
 
-    Returns a plain list of strings, e.g. ``["NVIDIA earnings", ...]``.
+    *country* is a name such as ``"united_states"`` or a two-letter code.
+    Reads Google Trends' public RSS feed.
     """
-    if TrendReq is None:
-        return None
-
     try:
-        pytrends = TrendReq()
-        time.sleep(_API_DELAY_SECONDS)
-        df = pytrends.trending_searches(pn=country)
+        key = country.strip().lower().replace(" ", "_")
+        geo = _GEO_CODES.get(key, key.upper())
+        resp = requests.get(_TRENDING_RSS, params={"geo": geo}, timeout=15)
+        resp.raise_for_status()
 
-        if df is None or df.empty:
-            logger.info(
-                "get_trending_searches: empty result for country=%s", country
-            )
-            return None
-
-        return [str(term) for term in df[0].tolist()]
+        items = ET.fromstring(resp.content).findall("./channel/item/title")
+        return [item.text for item in items if item.text] or None
     except Exception:
         logger.exception(
             "get_trending_searches failed for country=%s", country

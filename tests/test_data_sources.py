@@ -100,3 +100,22 @@ def test_bill_auctions_carry_the_discount_rate(monkeypatch):
         treasury, "_fiscal_get", lambda url: FakeResponse({"data": [record]})
     )
     assert treasury.get_treasury_auctions()[0]["high_discount_rate"] == 4.05
+
+
+def test_trending_searches_reads_the_rss_feed(monkeypatch):
+    feed = (
+        b"<rss><channel><title>Daily Search Trends</title>"
+        b"<item><title>first term</title></item>"
+        b"<item><title>second term</title></item></channel></rss>"
+    )
+    seen = {}
+
+    def get(url, params=None, timeout=None):
+        seen.update(params)
+        return FakeResponse(content=feed)
+
+    monkeypatch.setattr(trends.requests, "get", get)
+    monkeypatch.setattr(trends, "TrendReq", None)
+
+    assert trends.get_trending_searches("united_kingdom") == ["first term", "second term"]
+    assert seen == {"geo": "GB"}
