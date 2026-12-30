@@ -1,16 +1,10 @@
+# Optional overrides for a source checkout, or point FINANCIAL_MCP_CONFIG at a copy.
 server:
-  host: "0.0.0.0"
+  host: "127.0.0.1"   # 0.0.0.0 exposes the server, without authentication, to your network
   port: 8520
   name: "financial-mcp"
 
-database:
-  path: "data/financial_mcp.db"
-
 scoring:
-  weights:
-    valuation: 0.40
-    momentum: 0.35
-    risk: 0.25
   buy_threshold: 65
   sell_threshold: 35
 
@@ -24,8 +18,3 @@ position_limits:
   aggressive:
     max_position: 0.12
     min_cash: 0.05
-
-stress_thresholds:
-  low: 0.15
-  medium: 0.30
-  high: 0.50

@@ -62,8 +62,18 @@ def _ticker(symbol: str):
     return yf.Ticker(symbol)
 
 
+# yf.download collects results in module globals, so concurrent calls can mix
+# up each other's data.
+_download_lock = threading.Lock()
+
+
 def yf_download(*args, **kwargs):
     """yf.download routed through the impersonating session when available."""
+    with _download_lock:
+        return _download(*args, **kwargs)
+
+
+def _download(*args, **kwargs):
     if _SESSION is not None and "session" not in kwargs:
         try:
             return yf.download(*args, session=_SESSION, **kwargs)

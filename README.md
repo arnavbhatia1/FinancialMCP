@@ -218,7 +218,8 @@ Everything works out of the box. These are only if you want to customize:
 | `FRED_API_KEY` | Unlocks the FRED macro tools — [grab a free key](https://fred.stlouisfed.org/docs/api/api_key.html) | unset (FRED tools limited) |
 | `SEC_USER_AGENT` | `Your Name you@example.com`; SEC requires a contact for `get_sec_filings` and `get_insider_trades` | project name only |
 | `FINANCIAL_MCP_DB_PATH` | Where paper-trading data is stored | `~/.financial-mcp/financial_mcp.db` |
-| `FINANCIAL_MCP_TRANSPORT` | `stdio` (for AI apps) or `sse` (network server) | `stdio` |
+| `FINANCIAL_MCP_TRANSPORT` | `stdio` (for AI apps), `streamable-http` or `sse` (network server) | `stdio` |
+| `FINANCIAL_MCP_HOST` / `FINANCIAL_MCP_PORT` | Where a network server listens. There is no authentication, so keep it local unless you add your own | `127.0.0.1` / `8520` |
 | `FINANCIAL_MCP_CONFIG` | Path to a custom `config.yaml` | built-in defaults |
 
 To set an env var in Claude Desktop / Cursor, add an `"env"` block to the config:
@@ -235,7 +236,8 @@ To set an env var in Claude Desktop / Cursor, add an `"env"` block to the config
 }
 ```
 
-**Running as a standalone network server?** `financial-mcp --transport sse`.
+**Running as a standalone network server?** `financial-mcp --transport streamable-http`
+(endpoint `/mcp`), or `--transport sse` (endpoint `/sse`).
 
 ---
 

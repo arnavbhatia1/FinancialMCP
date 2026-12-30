@@ -11,6 +11,7 @@ empty container -- callers never need to handle EDGAR errors.
 import logging
 import os
 import re
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -23,9 +24,9 @@ logger = logging.getLogger(__name__)
 # Module-level state
 # ---------------------------------------------------------------------------
 
-_DEFAULT_USER_AGENT = (
-    "financial-mcp-server (+https://github.com/arnavbhatia1/FinancialMCP)"
-)
+# SEC refuses agents containing a URL. Without a contact, full-text search and
+# submissions work; the ticker list on www.sec.gov does not.
+_DEFAULT_USER_AGENT = "financial-mcp-server research-client"
 
 
 def _user_agent() -> str:
@@ -49,12 +50,12 @@ _RATE_LIMIT_DELAY = 0.1  # seconds between SEC requests
 # Internal helpers
 # ---------------------------------------------------------------------------
 
-_last_status: int | None = None
+_local = threading.local()  # last response status, per worker thread
 
 
 def failure_hint() -> str:
     """What to tell a caller after SEC refused the request."""
-    if _last_status != 403 or os.environ.get("SEC_USER_AGENT", "").strip():
+    if getattr(_local, "status", None) != 403 or os.environ.get("SEC_USER_AGENT", "").strip():
         return ""
     return (
         " SEC rejected the request as anonymous: set the SEC_USER_AGENT "
@@ -67,12 +68,11 @@ def _sec_get(url: str, *, timeout: int = 15) -> requests.Response | None:
 
     Returns the Response on success, or None on any failure.
     """
-    global _last_status  # noqa: PLW0603
     try:
         time.sleep(_RATE_LIMIT_DELAY)
-        _last_status = None
+        _local.status = None
         resp = _SESSION.get(url, timeout=timeout)
-        _last_status = resp.status_code if hasattr(resp, "status_code") else None
+        _local.status = resp.status_code if hasattr(resp, "status_code") else None
         resp.raise_for_status()
         return resp
     except Exception:

@@ -1,12 +1,15 @@
 """FinancialMCP — MCP server for AI-powered stock market intelligence."""
 
 import argparse
+import functools
 import json
 import logging
+import math
 import os
 import sys
 from pathlib import Path
 
+import anyio
 import yaml
 from mcp.server.fastmcp import FastMCP
 
@@ -27,7 +30,7 @@ logger = logging.getLogger(__name__)
 # Baseline config so a pip-installed server works with no config.yaml present.
 # A config file (if found) is shallow-merged on top of this.
 DEFAULT_CONFIG: dict = {
-    "server": {"host": "0.0.0.0", "port": 8520, "name": "financial-mcp"},
+    "server": {"host": "127.0.0.1", "port": 8520, "name": "financial-mcp"},
     "database": {"path": ""},  # resolved separately; see _resolve_db_path
     "scoring": {"buy_threshold": 65, "sell_threshold": 35},
     "position_limits": {
@@ -41,19 +44,24 @@ DEFAULT_CONFIG: dict = {
 def _load_config() -> dict:
     """Load config.yaml if present, merged over DEFAULT_CONFIG.
 
-    Search order: $FINANCIAL_MCP_CONFIG, repo root, CWD. When none exist the
-    embedded defaults are used so the server runs anywhere it's installed.
+    Search order: $FINANCIAL_MCP_CONFIG, then the source checkout. The working
+    directory is not searched: it belongs to whatever app launched the server.
     """
     candidates = [
         os.environ.get("FINANCIAL_MCP_CONFIG"),
         os.path.join(_root, "config.yaml"),
-        os.path.join(os.getcwd(), "config.yaml"),
     ]
     loaded: dict = {}
     for candidate in candidates:
         if candidate and os.path.exists(candidate):
-            with open(candidate) as f:
-                loaded = yaml.safe_load(f) or {}
+            try:
+                with open(candidate) as f:
+                    loaded = yaml.safe_load(f) or {}
+            except (OSError, yaml.YAMLError):
+                logger.exception("Ignoring unreadable config %s", candidate)
+            if not isinstance(loaded, dict):
+                logger.error("Ignoring config %s: not a mapping", candidate)
+                loaded = {}
             break
 
     # Shallow merge: file sections override default sections wholesale.
@@ -102,20 +110,53 @@ except Exception:
 # log_level flows through to uvicorn's access logger; default WARNING so the
 # SSE server doesn't print a line per tool call. Set FINANCIAL_MCP_LOG_LEVEL=DEBUG
 # (or INFO) to see request traffic.
-_log_level = os.environ.get("FINANCIAL_MCP_LOG_LEVEL", "WARNING").upper()
+_LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
+
+
+def _log_level_name(value: str, default: str) -> str:
+    return value.upper() if value.upper() in _LOG_LEVELS else default
+
+
 mcp = FastMCP(
     _server_cfg.get("name", "financial-mcp"),
-    host=_server_cfg.get("host", "0.0.0.0"),
-    port=_server_cfg.get("port", 8520),
-    log_level=_log_level,
+    host=os.environ.get("FINANCIAL_MCP_HOST") or _server_cfg.get("host", "127.0.0.1"),
+    port=int(os.environ.get("FINANCIAL_MCP_PORT") or _server_cfg.get("port", 8520)),
+    log_level=_log_level_name(os.environ.get("FINANCIAL_MCP_LOG_LEVEL", ""), "WARNING"),
 )
+
+
+def _tool(fn):
+    """Register *fn* to run in a worker thread.
+
+    Tools block on network calls; on the event loop, one slow scan would stall
+    every other request. The plain function is returned for direct use.
+    """
+    @functools.wraps(fn)
+    async def run(*args, **kwargs):
+        return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))
+
+    mcp.tool()(run)
+    return fn
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+def _clean(obj):
+    """Make *obj* valid JSON: NaN/Infinity become null, numpy scalars unwrap."""
+    if isinstance(obj, dict):
+        return {str(k): _clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_clean(v) for v in obj]
+    if hasattr(obj, "item") and getattr(obj, "ndim", None) == 0:
+        obj = obj.item()
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
+
+
 def _json(obj) -> str:
-    """Serialize to compact JSON, handling None gracefully."""
-    return json.dumps(obj, default=str)
+    """Serialize to strict JSON."""
+    return json.dumps(_clean(obj), default=str, allow_nan=False)
 
 
 def _error(tool_name: str, msg: str) -> str:
@@ -147,7 +188,7 @@ def _parse_sentiment(sentiment: str) -> float | None:
 
 # ── Analysis & Scoring Tools ─────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def analyze_ticker(symbol: str) -> str:
     """Full analysis of a ticker: fundamentals, momentum, and composite score."""
     try:
@@ -184,7 +225,7 @@ def analyze_ticker(symbol: str) -> str:
         return _error("analyze_ticker", str(e))
 
 
-@mcp.tool()
+@_tool
 def scan_universe(symbols: str) -> str:
     """Score a list of tickers and return them ranked by composite score.
 
@@ -211,7 +252,7 @@ def scan_universe(symbols: str) -> str:
         return _error("scan_universe", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_fundamentals(symbol: str) -> str:
     """Get fundamental metrics for a ticker: PE, EV/EBITDA, P/B, dividend yield, market cap, sector."""
     try:
@@ -225,7 +266,7 @@ def get_fundamentals(symbol: str) -> str:
         return _error("get_fundamentals", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_momentum(symbol: str) -> str:
     """Get momentum signals: 30/90-bar price momentum, volatility, relative strength (excess return vs SPY), max drawdown."""
     try:
@@ -239,7 +280,7 @@ def get_momentum(symbol: str) -> str:
         return _error("get_momentum", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_price(symbol: str) -> str:
     """Get the current price for a ticker symbol."""
     try:
@@ -253,7 +294,7 @@ def get_price(symbol: str) -> str:
         return _error("get_price", str(e))
 
 
-@mcp.tool()
+@_tool
 def score_ticker(symbol: str, sentiment: str = "") -> str:
     """Score a single ticker (0-100) with component breakdown.
 
@@ -290,7 +331,7 @@ def score_ticker(symbol: str, sentiment: str = "") -> str:
 
 # ── Price Action & Technicals Tools ──────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_price_history(symbol: str, period: str = "3mo", interval: str = "1d") -> str:
     """Get OHLCV price bars for a ticker.
 
@@ -310,7 +351,7 @@ def get_price_history(symbol: str, period: str = "3mo", interval: str = "1d") ->
         return _error("get_price_history", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_technical_indicators(symbol: str) -> str:
     """Get technical indicators for a ticker: RSI, MACD, SMAs (20/50/200), Bollinger Bands, ATR, 52-week levels, volume ratio — plus a plain-English summary of the signals."""
     try:
@@ -324,7 +365,7 @@ def get_technical_indicators(symbol: str) -> str:
         return _error("get_technical_indicators", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_sector_performance() -> str:
     """Get performance of all 11 S&P sector ETFs vs SPY over 1d/5d/1mo/3mo, ranked, with leaders and laggards — a one-call view of sector rotation."""
     try:
@@ -339,7 +380,7 @@ def get_sector_performance() -> str:
 
 # ── Company Intelligence Tools ───────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_ticker_news(symbol: str, count: int = 10) -> str:
     """Get the latest news headlines for a ticker with publisher, date, and summary.
 
@@ -358,7 +399,7 @@ def get_ticker_news(symbol: str, count: int = 10) -> str:
         return _error("get_ticker_news", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_earnings_info(symbol: str) -> str:
     """Get earnings data for a ticker: next earnings date, EPS estimate, and recent quarters' estimate vs actual with surprise %. Critical before holding through an earnings event."""
     try:
@@ -372,7 +413,7 @@ def get_earnings_info(symbol: str) -> str:
         return _error("get_earnings_info", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_analyst_ratings(symbol: str) -> str:
     """Get analyst price targets (mean/high/low), upside vs current price, consensus recommendation, and the monthly recommendation trend."""
     try:
@@ -386,7 +427,7 @@ def get_analyst_ratings(symbol: str) -> str:
         return _error("get_analyst_ratings", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_options_snapshot(symbol: str, expiry: str = "") -> str:
     """Get an options-market snapshot for a ticker: put/call volume and open-interest ratios, ATM implied volatility, and max pain for one expiry.
 
@@ -407,7 +448,7 @@ def get_options_snapshot(symbol: str, expiry: str = "") -> str:
 
 # ── SEC EDGAR Tools ───────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_sec_filings(symbol: str, filing_type: str = "10-K", count: int = 5) -> str:
     """Get recent SEC filings for a company.
 
@@ -428,7 +469,7 @@ def get_sec_filings(symbol: str, filing_type: str = "10-K", count: int = 5) -> s
         return _error("get_sec_filings", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_insider_trades(symbol: str, days: int = 90) -> str:
     """Get recent insider trading filings (Forms 3/4/5) for a company.
 
@@ -448,7 +489,7 @@ def get_insider_trades(symbol: str, days: int = 90) -> str:
         return _error("get_insider_trades", str(e))
 
 
-@mcp.tool()
+@_tool
 def search_sec_filings(query: str, filing_type: str = "", count: int = 10) -> str:
     """Search SEC EDGAR full-text for filings matching a query.
 
@@ -471,7 +512,7 @@ def search_sec_filings(query: str, filing_type: str = "", count: int = 10) -> st
 
 # ── FRED Macro Tools ─────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_economic_indicator(series_id: str, limit: int = 100) -> str:
     """Get economic data from FRED (Federal Reserve). Common series: GDP, CPIAUCSL, UNRATE, FEDFUNDS, DFF, T10Y2Y, VIXCLS.
 
@@ -489,7 +530,7 @@ def get_economic_indicator(series_id: str, limit: int = 100) -> str:
         return _error("get_economic_indicator", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_yield_curve() -> str:
     """Get the current US Treasury yield curve with inversion detection."""
     try:
@@ -502,7 +543,7 @@ def get_yield_curve() -> str:
         return _error("get_yield_curve", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_economic_snapshot() -> str:
     """Get a snapshot of key economic indicators: GDP, CPI, unemployment, fed funds, VIX, credit spreads."""
     try:
@@ -515,7 +556,7 @@ def get_economic_snapshot() -> str:
         return _error("get_economic_snapshot", str(e))
 
 
-@mcp.tool()
+@_tool
 def search_fred_series(query: str, limit: int = 10) -> str:
     """Search FRED for economic data series by keyword — use this to find the right series ID before calling get_economic_indicator.
 
@@ -537,7 +578,7 @@ def search_fred_series(query: str, limit: int = 10) -> str:
 
 # ── CFTC COT Tools ───────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_futures_positioning(market: str, limit: int = 10) -> str:
     """Get CFTC Commitments of Traders data showing how commercials and speculators are positioned.
 
@@ -555,7 +596,7 @@ def get_futures_positioning(market: str, limit: int = 10) -> str:
         return _error("get_futures_positioning", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_smart_money_signal(market: str) -> str:
     """Get a bullish/bearish/neutral signal based on commercial hedger positioning (the 'smart money').
 
@@ -574,7 +615,7 @@ def get_smart_money_signal(market: str) -> str:
 
 # ── Google Trends Tools ──────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_search_trends(keywords: str, timeframe: str = "today 3-m") -> str:
     """Get Google Trends search interest over time. Useful as a leading indicator for market sentiment.
 
@@ -600,7 +641,7 @@ def get_search_trends(keywords: str, timeframe: str = "today 3-m") -> str:
         return _error("get_search_trends", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_trending_searches(country: str = "united_states") -> str:
     """Get currently trending Google searches for a country."""
     try:
@@ -615,7 +656,7 @@ def get_trending_searches(country: str = "united_states") -> str:
 
 # ── Treasury Tools ───────────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_treasury_rates(days: int = 30) -> str:
     """Get US Treasury average interest rates (monthly data).
 
@@ -632,7 +673,7 @@ def get_treasury_rates(days: int = 30) -> str:
         return _error("get_treasury_rates", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_treasury_yield_curve(days: int = 5) -> str:
     """Get daily Treasury yield curve data (1mo through 30yr maturities)."""
     try:
@@ -645,7 +686,7 @@ def get_treasury_yield_curve(days: int = 5) -> str:
         return _error("get_treasury_yield_curve", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_treasury_auctions(security_type: str = "", days: int = 30) -> str:
     """Get recent Treasury auction results.
 
@@ -668,7 +709,7 @@ def get_treasury_auctions(security_type: str = "", days: int = 30) -> str:
 
 # ── Market Regime Tools ──────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def get_market_brief() -> str:
     """One-call market situational awareness: regime (BULL/BEAR/...), VIX analysis, sector rotation (leaders/laggards), and the Treasury yield curve. Each section degrades independently if its data source is down — call this first to orient before deeper analysis."""
     try:
@@ -711,7 +752,7 @@ def get_market_brief() -> str:
         return _error("get_market_brief", str(e))
 
 
-@mcp.tool()
+@_tool
 def detect_market_regime() -> str:
     """Classify current market regime: BULL, BEAR, SIDEWAYS, HIGH_VOLATILITY, or CRASH. Uses SPY and VIX signals."""
     try:
@@ -724,7 +765,7 @@ def detect_market_regime() -> str:
         return _error("detect_market_regime", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_regime_history(months: int = 12) -> str:
     """Get monthly market regime classification for the last N months.
 
@@ -741,7 +782,7 @@ def get_regime_history(months: int = 12) -> str:
         return _error("get_regime_history", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_vix_analysis() -> str:
     """Analyze VIX: current level, 1-year percentile, term structure, and fear signal."""
     try:
@@ -756,7 +797,7 @@ def get_vix_analysis() -> str:
 
 # ── Anomaly Scanner Tools ────────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def scan_anomalies(symbols: str = "", lookback_days: int = 30) -> str:
     """Scan for market anomalies: volume spikes, price gaps, 52-week extremes, volatility expansion, momentum divergence.
 
@@ -775,7 +816,7 @@ def scan_anomalies(symbols: str = "", lookback_days: int = 30) -> str:
         return _error("scan_anomalies", str(e))
 
 
-@mcp.tool()
+@_tool
 def scan_volume_leaders(symbols: str = "", min_ratio: float = 2.0) -> str:
     """Find stocks with unusual volume (today's volume vs 20-day average).
 
@@ -794,7 +835,7 @@ def scan_volume_leaders(symbols: str = "", min_ratio: float = 2.0) -> str:
         return _error("scan_volume_leaders", str(e))
 
 
-@mcp.tool()
+@_tool
 def scan_gap_movers(symbols: str = "", min_gap_pct: float = 2.0) -> str:
     """Find stocks that gapped significantly at market open.
 
@@ -815,7 +856,7 @@ def scan_gap_movers(symbols: str = "", min_gap_pct: float = 2.0) -> str:
 
 # ── Portfolio & Trading Tools ────────────────────────────────────────────────
 
-@mcp.tool()
+@_tool
 def create_portfolio(
     starting_capital: float,
     risk_profile: str,
@@ -841,7 +882,7 @@ def create_portfolio(
         return _error("create_portfolio", str(e))
 
 
-@mcp.tool()
+@_tool
 def list_portfolios() -> str:
     """List every paper portfolio with its id, name, cash and profile — call this to find a portfolio_id."""
     try:
@@ -852,7 +893,7 @@ def list_portfolios() -> str:
         return _error("list_portfolios", str(e))
 
 
-@mcp.tool()
+@_tool
 def analyze_portfolio(portfolio_id: str) -> str:
     """Portfolio summary with holdings, allocations, performance, and risk."""
     try:
@@ -882,7 +923,7 @@ def analyze_portfolio(portfolio_id: str) -> str:
         return _error("analyze_portfolio", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_holdings(portfolio_id: str) -> str:
     """List current holdings in a portfolio with values and metadata."""
     try:
@@ -896,7 +937,7 @@ def get_holdings(portfolio_id: str) -> str:
         return _error("get_holdings", str(e))
 
 
-@mcp.tool()
+@_tool
 def get_trades(portfolio_id: str, status: str = "") -> str:
     """Get trade history for a portfolio, optionally filtered by status.
 
@@ -916,7 +957,7 @@ def get_trades(portfolio_id: str, status: str = "") -> str:
         return _error("get_trades", str(e))
 
 
-@mcp.tool()
+@_tool
 def execute_buy(portfolio_id: str, symbol: str, shares: int) -> str:
     """Buy shares of a stock/ETF in a portfolio.
 
@@ -936,7 +977,7 @@ def execute_buy(portfolio_id: str, symbol: str, shares: int) -> str:
         return _error("execute_buy", str(e))
 
 
-@mcp.tool()
+@_tool
 def execute_sell(portfolio_id: str, symbol: str, shares: int) -> str:
     """Sell shares of a stock/ETF from a portfolio.
 
@@ -956,7 +997,7 @@ def execute_sell(portfolio_id: str, symbol: str, shares: int) -> str:
         return _error("execute_sell", str(e))
 
 
-@mcp.tool()
+@_tool
 def run_rebalance(portfolio_id: str, trigger: str = "agent", symbols: str = "") -> str:
     """Run a full rebalance cycle: score universe, generate signals, execute trades.
 
@@ -974,7 +1015,7 @@ def run_rebalance(portfolio_id: str, trigger: str = "agent", symbols: str = "") 
         return _error("run_rebalance", str(e))
 
 
-@mcp.tool()
+@_tool
 def check_risk(portfolio_id: str) -> str:
     """Assess portfolio risk: stress score, scenario drawdowns, sector/geo allocation."""
     try:
@@ -1007,40 +1048,45 @@ def main():
     """Run the MCP server.
 
     Defaults to stdio — the transport used by ``uvx``, Claude Desktop, and
-    Claude Code. Use ``--transport sse`` (or ``FINANCIAL_MCP_TRANSPORT=sse``)
-    for the network/SSE server. All logging goes to stderr so it never
+    Claude Code. Use ``--transport streamable-http`` or ``--transport sse`` (or
+    ``FINANCIAL_MCP_TRANSPORT``) for a network server. All logging goes to stderr so it never
     corrupts the stdio JSON-RPC channel on stdout.
     """
     parser = argparse.ArgumentParser(prog="financial-mcp",
                                      description="MCP server for stock market intelligence")
     parser.add_argument(
         "--transport",
-        choices=["stdio", "sse"],
+        choices=["stdio", "sse", "streamable-http"],
         default=os.environ.get("FINANCIAL_MCP_TRANSPORT", "stdio"),
         help="Transport to use (default: stdio).",
     )
     args = parser.parse_args()
+    # argparse does not check a default taken from the environment.
+    if args.transport not in ("stdio", "sse", "streamable-http"):
+        parser.error(f"invalid FINANCIAL_MCP_TRANSPORT: {args.transport!r}")
 
-    log_level = os.environ.get("FINANCIAL_MCP_LOG_LEVEL", "INFO").upper()
+    log_level = _log_level_name(os.environ.get("FINANCIAL_MCP_LOG_LEVEL", ""), "INFO")
     logging.basicConfig(
-        level=getattr(logging, log_level, logging.INFO),
+        level=getattr(logging, log_level),
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
         stream=sys.stderr,
     )
-    # The SSE transport logs one access line + one "Processing request" line per
-    # tool call — far too noisy when an agent polls every second. Silence those
-    # high-volume loggers unless explicitly debugging (FINANCIAL_MCP_LOG_LEVEL=DEBUG).
+    # The network transports log one access line + one "Processing request" line
+    # per tool call — far too noisy when an agent polls every second.
     if log_level != "DEBUG":
         logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
         logging.getLogger("mcp").setLevel(logging.WARNING)
 
-    if args.transport == "sse":
-        logger.info("Starting FinancialMCP (SSE) on %s:%s",
-                    _server_cfg.get("host", "0.0.0.0"), _server_cfg.get("port", 8520))
-        mcp.run(transport="sse")
-    else:
+    if args.transport == "stdio":
         logger.info("Starting FinancialMCP (stdio)")
         mcp.run(transport="stdio")
+    else:
+        logger.info("Starting FinancialMCP (%s) on %s:%s",
+                    args.transport, mcp.settings.host, mcp.settings.port)
+        if args.transport == "sse":
+            mcp.run(transport="sse")
+        else:
+            mcp.run(transport="streamable-http")
 
 
 if __name__ == "__main__":

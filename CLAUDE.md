@@ -18,8 +18,8 @@ MCP-compatible AI agent. Published to PyPI as `financial-mcp-server`.
 - Build: `python -m build`
 
 ## Transport
-Defaults to **stdio** (uvx / Claude Desktop / Claude Code). SSE is opt-in via
-`--transport sse` or `FINANCIAL_MCP_TRANSPORT=sse`. All logging goes to **stderr** —
+Defaults to **stdio** (uvx / Claude Desktop / Claude Code). `streamable-http` and
+`sse` are opt-in via `--transport` or `FINANCIAL_MCP_TRANSPORT`, and listen on 127.0.0.1. All logging goes to **stderr** —
 never print to stdout; it is the JSON-RPC channel.
 
 ## Config / env
@@ -28,7 +28,7 @@ Optional: `FRED_API_KEY`, `FINANCIAL_MCP_DB_PATH` (default `~/.financial-mcp/fin
 `FINANCIAL_MCP_CONFIG`, `FINANCIAL_MCP_TRANSPORT`. Never default the DB under site-packages.
 
 ## Structure
-- `financial_mcp/server.py` — FastMCP app + all `@mcp.tool()` definitions (the registry)
+- `financial_mcp/server.py` — FastMCP app + all `@_tool` definitions (the registry)
 - `financial_mcp/engine.py` — composite scoring (valuation/momentum/risk); weights are
   code constants, not config
 - `financial_mcp/market_data.py` — yfinance access (shared session + TTL cache)
@@ -42,6 +42,7 @@ Optional: `FRED_API_KEY`, `FINANCIAL_MCP_DB_PATH` (default `~/.financial-mcp/fin
   Mirror the registered tool count in `test_server.py`
 
 ## Conventions
+- Register tools with `@_tool` (runs them in a worker thread), not `@mcp.tool()`.
 - Every tool wraps its body in try/except and returns JSON via `_json` / `_error`.
 - Keep `README.md` tool tables and `EXPECTED_TOOL_COUNT` in `tests/test_server.py` in
   sync with the registered tools — update all three in the same commit.
