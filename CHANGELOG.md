@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   titles and units are empty.
 
 ### Fixed
+- With debug logging on, the FRED API key appeared in the logs.
 - A FRED outage returned a yield curve or snapshot of blanks instead of an error.
 
 ## [0.1.14] - 2026-12-29

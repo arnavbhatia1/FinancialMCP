@@ -159,3 +159,15 @@ def test_rejection_by_sec_says_what_to_set(monkeypatch):
 def test_bad_trend_arguments_are_explained():
     assert "today 3-m" in json.loads(server.get_search_trends("a", "yesterday"))["error"]
     assert "5" in json.loads(server.get_search_trends("a,b,c,d,e,f"))["error"]
+
+
+def test_debug_logging_of_the_request_url_hides_the_key(caplog):
+    # urllib3 logs each request line, query string included, at DEBUG.
+    with caplog.at_level(logging.DEBUG, logger="urllib3.connectionpool"):
+        logging.getLogger("urllib3.connectionpool").debug(
+            '%s://%s:%s "%s %s %s" %s %s', "https", "api.stlouisfed.org", 443, "GET",
+            "/fred/series?series_id=UNRATE&api_key=SECRETKEY&file_type=json",
+            "HTTP/1.1", 200, 10,
+        )
+    assert "series_id=UNRATE" in caplog.text
+    assert "SECRETKEY" not in caplog.text

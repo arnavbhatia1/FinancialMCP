@@ -24,6 +24,18 @@ _SERIES_ID = re.compile(r"[A-Za-z0-9_]{1,40}")
 
 _api_key = os.environ.get("FRED_API_KEY", "")
 
+
+def _hide_api_key(record: logging.LogRecord) -> bool:
+    """FRED only takes the key in the URL, which urllib3 logs at DEBUG."""
+    message = record.getMessage()
+    if "api_key=" in message:
+        record.msg = re.sub(r"(api_key=)[^&\s\"']+", r"\1***", message)
+        record.args = ()
+    return True
+
+
+logging.getLogger("urllib3.connectionpool").addFilter(_hide_api_key)
+
 _NO_KEY_ERROR = {
     "error": (
         "FRED_API_KEY not set. "
