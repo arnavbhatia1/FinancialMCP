@@ -24,20 +24,16 @@ SECTOR_SENSITIVITY: dict[str, dict[str, float]] = {
 
 _DEFAULT_SENSITIVITY: dict[str, float] = {"2008": 0.50, "2020": 0.30, "2022": 0.20}
 
-# Fallback position limits when no config is provided.
-_DEFAULT_POSITION_LIMITS: dict[str, float] = {
-    "max_position": 0.08,
-    "max_sector": 0.30,
-}
-
-
 # ---------------------------------------------------------------------------
 # Allocation helpers
 # ---------------------------------------------------------------------------
 
 
 def _holding_value(holding: dict) -> float:
-    """Proxy current value as shares * avg_cost_basis."""
+    """Market value when the holding has been priced, else cost."""
+    value = holding.get("current_value")
+    if value is not None:
+        return value
     return holding.get("shares", 0) * holding.get("avg_cost_basis", 0)
 
 
@@ -47,7 +43,6 @@ def get_sector_allocation(
 ) -> dict[str, float]:
     """Return a mapping of sector -> weight (0-1) in the portfolio.
 
-    Uses shares * avg_cost_basis as a proxy for current market value.
     Returns an empty dict when *portfolio_value* is zero or negative.
     """
     if portfolio_value <= 0:
@@ -84,77 +79,6 @@ def get_geo_allocation(
         geo: total / portfolio_value
         for geo, total in geo_totals.items()
     }
-
-
-# ---------------------------------------------------------------------------
-# Position-limit checks
-# ---------------------------------------------------------------------------
-
-
-def check_position_limits(
-    symbol: str,
-    proposed_value: float,
-    holdings: list[dict],
-    portfolio_value: float,
-    risk_profile: str,
-    config: dict[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Validate a proposed position against risk-profile limits.
-
-    Returns ``{"allowed": True/False, "violations": [...]}``.
-    """
-    violations: list[str] = []
-
-    if portfolio_value <= 0:
-        violations.append("Portfolio value is zero or negative")
-        return {"allowed": False, "violations": violations}
-
-    # Resolve limits from config or fall back to moderate defaults.
-    limits = _DEFAULT_POSITION_LIMITS
-    if config is not None:
-        profile_limits = (
-            config.get("position_limits", {}).get(risk_profile)
-        )
-        if profile_limits is not None:
-            limits = profile_limits
-
-    max_position = limits.get("max_position", _DEFAULT_POSITION_LIMITS["max_position"])
-    max_sector = limits.get("max_sector", _DEFAULT_POSITION_LIMITS["max_sector"])
-
-    # --- single-position concentration ---
-    position_weight = proposed_value / portfolio_value
-    if position_weight > max_position:
-        violations.append(
-            f"{symbol} position would be {position_weight:.1%} of portfolio, "
-            f"exceeding {risk_profile} limit of {max_position:.0%}"
-        )
-
-    # --- sector concentration after trade ---
-    # Determine the sector of the proposed symbol from existing holdings.
-    proposed_sector: str | None = None
-    for h in holdings:
-        if h.get("symbol") == symbol:
-            proposed_sector = h.get("sector")
-            break
-
-    if proposed_sector is not None:
-        sector_alloc = get_sector_allocation(holdings, portfolio_value)
-        current_sector_weight = sector_alloc.get(proposed_sector, 0)
-        added_weight = proposed_value / portfolio_value
-        new_sector_weight = current_sector_weight + added_weight
-        if new_sector_weight > max_sector:
-            violations.append(
-                f"{proposed_sector} sector would be {new_sector_weight:.1%} of portfolio, "
-                f"exceeding {risk_profile} limit of {max_sector:.0%}"
-            )
-
-    allowed = len(violations) == 0
-    if not allowed:
-        logger.warning(
-            "Position-limit violations for %s: %s", symbol, violations
-        )
-
-    return {"allowed": allowed, "violations": violations}
 
 
 # ---------------------------------------------------------------------------

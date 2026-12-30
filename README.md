@@ -3,7 +3,7 @@
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/financial-mcp-server?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/financial-mcp-server)
 
 Give your AI agent real stock-market data. This is an [MCP](https://modelcontextprotocol.io)
-server with **42 tools** for prices, technicals, fundamentals, news, earnings, options,
+server with **43 tools** for prices, technicals, fundamentals, news, earnings, options,
 analyst ratings, SEC filings, macro data, futures positioning, market-regime detection,
 and paper trading — usable by any MCP-compatible LLM or agent (Claude, Cursor, and more).
 
@@ -121,7 +121,7 @@ If it answers with a live price, you're connected. Other things to try:
 
 ---
 
-## What you can ask for (all 42 tools)
+## What you can ask for (all 43 tools)
 
 You don't call these directly — your agent picks the right one from your question.
 This is just a reference for what's available.
@@ -196,6 +196,7 @@ This is just a reference for what's available.
 | Tool | What it does |
 |------|-------------|
 | `create_portfolio` | Start a paper portfolio (capital, risk profile, horizon) |
+| `list_portfolios` | List your portfolios and their ids |
 | `analyze_portfolio` | Holdings, allocations, performance, and risk summary |
 | `get_holdings` | Current positions with values |
 | `get_trades` | Trade history (filter by status) |

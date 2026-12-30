@@ -1,6 +1,6 @@
 # CLAUDE.md — financial-mcp-server
 
-MCP server exposing 42 stock-market / macro / paper-trading tools to any
+MCP server exposing 43 stock-market / macro / paper-trading tools to any
 MCP-compatible AI agent. Published to PyPI as `financial-mcp-server`.
 
 ## Tech stack

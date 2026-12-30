@@ -2,7 +2,8 @@
 
 import json
 import sqlite3
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -18,10 +19,32 @@ def set_db_path(path: str) -> None:
 def get_connection() -> sqlite3.Connection:
     """Return a connection with Row factory, creating parent dirs if needed."""
     Path(_db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(_db_path)
+    conn = sqlite3.connect(_db_path, timeout=30)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def transaction():
+    """One write transaction. The write lock is taken up front, so a balance read
+    inside it cannot be changed by another thread or process before commit."""
+    conn = get_connection()
+    conn.isolation_level = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
 
 
 def init_db() -> None:
@@ -106,7 +129,7 @@ def create_portfolio(
 ) -> str:
     """Create a new portfolio and return its id."""
     portfolio_id = str(uuid4())
-    now = datetime.utcnow().isoformat()
+    now = _now()
     conn = get_connection()
     try:
         conn.execute(
@@ -145,6 +168,16 @@ def get_portfolio(portfolio_id: str) -> dict | None:
         conn.close()
 
 
+def list_portfolios() -> list[dict]:
+    """Every portfolio, oldest first."""
+    conn = get_connection()
+    try:
+        rows = conn.execute("SELECT * FROM portfolios ORDER BY created_at").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
 def update_portfolio(portfolio_id: str, **kwargs) -> None:
     """Update specified columns on a portfolio."""
     if not kwargs:
@@ -173,62 +206,10 @@ def get_holdings(portfolio_id: str) -> list[dict]:
     conn = get_connection()
     try:
         rows = conn.execute(
-            "SELECT * FROM holdings WHERE portfolio_id = ?",
+            "SELECT * FROM holdings WHERE portfolio_id = ? ORDER BY symbol",
             (portfolio_id,),
         ).fetchall()
         return [dict(r) for r in rows]
-    finally:
-        conn.close()
-
-
-def upsert_holding(
-    portfolio_id: str,
-    symbol: str,
-    shares: float,
-    avg_cost_basis: float,
-    asset_type: str = "stock",
-    sector: str | None = None,
-    geography: str = "us",
-    company_name: str | None = None,
-    acquired_at: str | None = None,
-) -> None:
-    """Insert or replace a holding row."""
-    acquired_at = acquired_at or datetime.utcnow().isoformat()
-    conn = get_connection()
-    try:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO holdings
-                (portfolio_id, symbol, shares, avg_cost_basis, asset_type,
-                 company_name, sector, geography, acquired_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                portfolio_id,
-                symbol,
-                shares,
-                avg_cost_basis,
-                asset_type,
-                company_name,
-                sector,
-                geography,
-                acquired_at,
-            ),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-
-def delete_holding(portfolio_id: str, symbol: str) -> None:
-    """Remove a holding from a portfolio."""
-    conn = get_connection()
-    try:
-        conn.execute(
-            "DELETE FROM holdings WHERE portfolio_id = ? AND symbol = ?",
-            (portfolio_id, symbol),
-        )
-        conn.commit()
     finally:
         conn.close()
 
@@ -238,37 +219,101 @@ def delete_holding(portfolio_id: str, symbol: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def save_trade(trade_dict: dict) -> None:
-    """Insert a trade row from a dict."""
-    conn = get_connection()
-    try:
+def apply_trade(
+    portfolio_id: str,
+    symbol: str,
+    action: str,
+    shares: int,
+    price: float,
+    profile: dict | None = None,
+    trigger: str = "agent",
+    formula_score: float | None = None,
+) -> None:
+    """Move cash, update the holding and record the trade, all or nothing.
+
+    Raises ValueError when cash or shares are insufficient.
+    """
+    total = shares * price
+    now = _now()
+    profile = profile or {}
+
+    with transaction() as conn:
+        row = conn.execute(
+            "SELECT current_cash FROM portfolios WHERE portfolio_id = ?",
+            (portfolio_id,),
+        ).fetchone()
+        if row is None:
+            raise ValueError(f"Portfolio not found: {portfolio_id}")
+        cash = row["current_cash"]
+        held = conn.execute(
+            "SELECT shares, avg_cost_basis FROM holdings "
+            "WHERE portfolio_id = ? AND symbol = ?",
+            (portfolio_id, symbol),
+        ).fetchone()
+
+        if action == "buy":
+            if cash < total:
+                raise ValueError(
+                    f"Insufficient cash: need ${total:,.2f} "
+                    f"but only ${cash:,.2f} available"
+                )
+            cash -= total
+            if held:
+                new_shares = held["shares"] + shares
+                new_avg = (held["shares"] * held["avg_cost_basis"] + total) / new_shares
+                conn.execute(
+                    "UPDATE holdings SET shares = ?, avg_cost_basis = ? "
+                    "WHERE portfolio_id = ? AND symbol = ?",
+                    (new_shares, new_avg, portfolio_id, symbol),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO holdings (portfolio_id, symbol, shares, "
+                    "avg_cost_basis, asset_type, company_name, sector, geography, "
+                    "acquired_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        portfolio_id, symbol, shares, price,
+                        profile.get("asset_type") or "stock",
+                        profile.get("company_name"),
+                        profile.get("sector"),
+                        profile.get("geography") or "us",
+                        now,
+                    ),
+                )
+        else:
+            if held is None:
+                raise ValueError(f"No holding found for {symbol}")
+            if held["shares"] < shares:
+                raise ValueError(
+                    f"Insufficient shares: trying to sell {shares} "
+                    f"but only {held['shares']:g} held"
+                )
+            cash += total
+            if held["shares"] == shares:
+                conn.execute(
+                    "DELETE FROM holdings WHERE portfolio_id = ? AND symbol = ?",
+                    (portfolio_id, symbol),
+                )
+            else:
+                conn.execute(
+                    "UPDATE holdings SET shares = ? "
+                    "WHERE portfolio_id = ? AND symbol = ?",
+                    (held["shares"] - shares, portfolio_id, symbol),
+                )
+
         conn.execute(
-            """
-            INSERT INTO trades
-                (trade_id, portfolio_id, symbol, action, shares, price,
-                 total_value, formula_score, reason, status, trigger,
-                 proposed_at, executed_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            "UPDATE portfolios SET current_cash = ? WHERE portfolio_id = ?",
+            (cash, portfolio_id),
+        )
+        conn.execute(
+            "INSERT INTO trades (trade_id, portfolio_id, symbol, action, shares, "
+            "price, total_value, formula_score, status, trigger, proposed_at, "
+            "executed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'executed', ?, ?, ?)",
             (
-                trade_dict.get("trade_id", str(uuid4())),
-                trade_dict["portfolio_id"],
-                trade_dict["symbol"],
-                trade_dict["action"],
-                trade_dict["shares"],
-                trade_dict["price"],
-                trade_dict["total_value"],
-                trade_dict.get("formula_score"),
-                trade_dict.get("reason"),
-                trade_dict.get("status", "executed"),
-                trade_dict.get("trigger"),
-                trade_dict.get("proposed_at", datetime.utcnow().isoformat()),
-                trade_dict.get("executed_at"),
+                str(uuid4()), portfolio_id, symbol, action, shares, price, total,
+                formula_score, trigger, now, now,
             ),
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def get_trades(
@@ -310,8 +355,13 @@ def save_snapshot(snapshot_dict: dict) -> None:
         if isinstance(val, dict):
             data[field] = json.dumps(val)
 
-    conn = get_connection()
-    try:
+    # One snapshot per portfolio per day: a second one replaces the first.
+    with transaction() as conn:
+        conn.execute(
+            "DELETE FROM portfolio_snapshots "
+            "WHERE portfolio_id = ? AND snapshot_date = ?",
+            (data["portfolio_id"], data["snapshot_date"]),
+        )
         conn.execute(
             """
             INSERT INTO portfolio_snapshots
@@ -337,9 +387,6 @@ def save_snapshot(snapshot_dict: dict) -> None:
                 data.get("geo_allocation"),
             ),
         )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def get_snapshots(

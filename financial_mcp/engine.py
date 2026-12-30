@@ -176,10 +176,12 @@ def compute_risk_penalty(
     holdings: list[dict] | None,
     portfolio_value: float,
     config: dict | None,
+    sector: str | None = None,
 ) -> float:
     """Portfolio-aware risk penalty (0-100).
 
-    Returns 0 when there is no portfolio context (holdings is ``None`` or empty).
+    *sector* is the candidate's sector, so a symbol not yet held is still
+    penalised for adding to a crowded sector. Returns 0 without portfolio context.
     """
     if not holdings:
         return 0.0
@@ -191,10 +193,10 @@ def compute_risk_penalty(
 
     # -- Sector concentration (weight 0.40) ----------------------------------
     max_sector = risk_cfg.get("max_sector_pct", 0.30)
-    symbol_sector = _get_sector_for_symbol(symbol, holdings)
+    symbol_sector = sector or _get_sector_for_symbol(symbol, holdings)
     if symbol_sector and portfolio_value > 0:
         sector_value = sum(
-            h.get("value", 0) for h in holdings if h.get("sector") == symbol_sector
+            _value_of(h) for h in holdings if h.get("sector") == symbol_sector
         )
         sector_pct = sector_value / portfolio_value
         if sector_pct > max_sector:
@@ -209,7 +211,7 @@ def compute_risk_penalty(
     if symbol_geo and geo_targets and portfolio_value > 0:
         max_geo = geo_targets.get(symbol_geo, 0.50)
         geo_value = sum(
-            h.get("value", 0) for h in holdings if h.get("geo") == symbol_geo
+            _value_of(h) for h in holdings if h.get("geography") == symbol_geo
         )
         geo_pct = geo_value / portfolio_value
         if geo_pct > max_geo:
@@ -250,8 +252,12 @@ def _get_sector_for_symbol(symbol: str, holdings: list[dict]) -> str | None:
 def _get_geo_for_symbol(symbol: str, holdings: list[dict]) -> str | None:
     for h in holdings:
         if h.get("symbol") == symbol:
-            return h.get("geo")
+            return h.get("geography")
     return None
+
+
+def _value_of(holding: dict) -> float:
+    return holding.get("current_value", holding.get("value", 0))
 
 
 # ---------------------------------------------------------------------------
@@ -282,7 +288,10 @@ def score_ticker(
     composites: dict[str, float | None] = {
         "valuation": compute_valuation_composite(fundamentals, sector_medians),
         "momentum": compute_momentum_composite(momentum, all_momentum),
-        "risk": compute_risk_penalty(symbol, holdings, portfolio_value, config),
+        "risk": compute_risk_penalty(
+            symbol, holdings, portfolio_value, config,
+            sector=(fundamentals or {}).get("sector"),
+        ),
     }
     if use_sentiment:
         composites["sentiment"] = sentiment

@@ -3,7 +3,7 @@
 from financial_mcp import server
 
 # Keep in sync with the tools documented in README.md.
-EXPECTED_TOOL_COUNT = 42
+EXPECTED_TOOL_COUNT = 43
 
 EXPECTED_SAMPLE = {
     "analyze_ticker", "scan_universe", "get_price",

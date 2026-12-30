@@ -1,235 +1,86 @@
 """Paper broker — executes simulated buy/sell trades against SQLite-backed portfolios."""
 
 import logging
-import uuid
-from datetime import datetime
 
 from . import db, market_data
+from .utils import as_number, normalize_symbol
 
 logger = logging.getLogger(__name__)
 
-COMMON_ETFS: set[str] = {
-    "SPY", "QQQ", "IVV", "VOO", "VTI",
-    "VXUS", "BND", "AGG", "GLD", "SLV",
-    "TLT", "IEF", "SHY", "VNQ", "SCHD",
-    "VIG", "VYM", "IWM", "DIA", "EFA",
-}
+_TRADABLE_TYPES = {"stock", "etf", "mutualfund"}
 
 
 class PaperBroker:
     """SQLite-backed paper trading broker.
 
     Each instance is bound to a single portfolio. Buy and sell methods
-    validate balances/holdings, persist state to the database, and return
-    a result dict describing success or failure.
+    validate the order, persist it atomically, and return a result dict
+    describing success or failure. Cash is in USD.
     """
 
     def __init__(self, portfolio_id: str) -> None:
         self.portfolio_id = portfolio_id
 
-        portfolio = db.get_portfolio(portfolio_id)
-        if portfolio is None:
+        if db.get_portfolio(portfolio_id) is None:
             raise ValueError(f"Portfolio not found: {portfolio_id}")
 
-    # ------------------------------------------------------------------
-    # Public API
-    # ------------------------------------------------------------------
-
-    def execute_buy(
-        self,
-        symbol: str,
-        shares: float,
-    ) -> dict:
+    def execute_buy(self, symbol: str, shares: int, **record) -> dict:
         """Buy *shares* of *symbol* at the current market price.
 
-        Returns a dict with ``success`` and trade details (or ``error``).
+        *record* may carry ``trigger`` and ``formula_score`` for the trade log.
         """
-        symbol = symbol.upper()
+        return self._execute("buy", symbol, shares, **record)
 
-        # --- Price lookup ---
-        price = market_data.get_current_price(symbol)
-        if price is None:
-            return {"success": False, "error": f"Could not fetch price for {symbol}"}
+    def execute_sell(self, symbol: str, shares: int, **record) -> dict:
+        """Sell *shares* of *symbol* at the current market price."""
+        return self._execute("sell", symbol, shares, **record)
 
-        total_cost = shares * price
+    def _execute(self, action: str, symbol: str, shares: int, **record) -> dict:
+        symbol = normalize_symbol(symbol)
 
-        # --- Cash check ---
-        portfolio = db.get_portfolio(self.portfolio_id)
-        if portfolio is None:
-            return {"success": False, "error": "Portfolio no longer exists"}
+        count = as_number(shares)
+        if count is None or count <= 0 or not count.is_integer():
+            return _refused(f"shares must be a positive whole number, got {shares}")
+        count = int(count)
 
-        available_cash: float = portfolio["current_cash"]
-        if available_cash < total_cost:
-            return {
-                "success": False,
-                "error": (
-                    f"Insufficient cash: need ${total_cost:,.2f} "
-                    f"but only ${available_cash:,.2f} available"
-                ),
-            }
+        price = as_number(market_data.get_current_price(symbol, fresh=True))
+        if price is None or price <= 0:
+            return _refused(f"Could not fetch price for {symbol}")
 
-        # --- Determine asset metadata ---
-        asset_type = "etf" if symbol in COMMON_ETFS else "stock"
-        sector: str | None = None
-        company_name: str | None = None
+        profile = None
+        if action == "buy":
+            profile = market_data.get_asset_profile(symbol)
+            currency = profile.get("currency")
+            if currency and currency != "USD":
+                return _refused(
+                    f"{symbol} is priced in {currency}; only USD instruments can be traded"
+                )
+            if profile.get("asset_type") not in _TRADABLE_TYPES:
+                return _refused(
+                    f"{symbol} is not a tradable security ({profile.get('asset_type')})"
+                )
 
-        fundamentals = market_data.get_fundamentals(symbol)
-        if fundamentals:
-            sector = fundamentals.get("sector")
-            company_name = fundamentals.get("name")
-
-        # --- Weighted average cost basis ---
-        existing_holdings = db.get_holdings(self.portfolio_id)
-        existing = next(
-            (h for h in existing_holdings if h["symbol"] == symbol), None
-        )
-
-        if existing:
-            old_shares: float = existing["shares"]
-            old_avg: float = existing["avg_cost_basis"]
-            new_avg = (old_shares * old_avg + shares * price) / (old_shares + shares)
-            new_shares = old_shares + shares
-        else:
-            new_avg = price
-            new_shares = shares
-
-        now = datetime.utcnow().isoformat()
-
-        # --- Persist ---
-        db.upsert_holding(
-            portfolio_id=self.portfolio_id,
-            symbol=symbol,
-            shares=new_shares,
-            avg_cost_basis=new_avg,
-            asset_type=asset_type,
-            sector=sector,
-            geography="us",
-            company_name=company_name,
-            acquired_at=now,
-        )
-        db.update_portfolio(
-            self.portfolio_id,
-            current_cash=available_cash - total_cost,
-        )
-
-        trade_id = str(uuid.uuid4())
-        db.save_trade({
-            "trade_id": trade_id,
-            "portfolio_id": self.portfolio_id,
-            "symbol": symbol,
-            "action": "buy",
-            "shares": shares,
-            "price": price,
-            "total_value": total_cost,
-            "status": "executed",
-            "trigger": "agent",
-            "proposed_at": now,
-            "executed_at": now,
-        })
-
-        logger.info(
-            "BUY %s x%.4f @ $%.2f (total $%.2f) — portfolio %s",
-            symbol, shares, price, total_cost, self.portfolio_id,
-        )
-
-        return {
-            "success": True,
-            "symbol": symbol,
-            "shares": shares,
-            "price": price,
-            "total_cost": total_cost,
-        }
-
-    def execute_sell(
-        self,
-        symbol: str,
-        shares: float,
-    ) -> dict:
-        """Sell *shares* of *symbol* at the current market price.
-
-        Returns a dict with ``success`` and trade details (or ``error``).
-        """
-        symbol = symbol.upper()
-
-        # --- Price lookup ---
-        price = market_data.get_current_price(symbol)
-        if price is None:
-            return {"success": False, "error": f"Could not fetch price for {symbol}"}
-
-        # --- Holding check ---
-        existing_holdings = db.get_holdings(self.portfolio_id)
-        holding = next(
-            (h for h in existing_holdings if h["symbol"] == symbol), None
-        )
-
-        if holding is None:
-            return {"success": False, "error": f"No holding found for {symbol}"}
-
-        held_shares: float = holding["shares"]
-        if held_shares < shares:
-            return {
-                "success": False,
-                "error": (
-                    f"Insufficient shares: trying to sell {shares} "
-                    f"but only {held_shares} held"
-                ),
-            }
-
-        total_proceeds = shares * price
-        now = datetime.utcnow().isoformat()
-
-        # --- Update or remove holding ---
-        remaining = held_shares - shares
-        if remaining == 0:
-            db.delete_holding(self.portfolio_id, symbol)
-        else:
-            db.upsert_holding(
-                portfolio_id=self.portfolio_id,
-                symbol=symbol,
-                shares=remaining,
-                avg_cost_basis=holding["avg_cost_basis"],
-                asset_type=holding.get("asset_type", "stock"),
-                sector=holding.get("sector"),
-                geography=holding.get("geography", "us"),
-                company_name=holding.get("company_name"),
-                acquired_at=holding.get("acquired_at", now),
+        try:
+            db.apply_trade(
+                self.portfolio_id, symbol, action, count, price,
+                profile=profile, **record,
             )
-
-        # --- Credit cash ---
-        portfolio = db.get_portfolio(self.portfolio_id)
-        if portfolio is None:
-            return {"success": False, "error": "Portfolio no longer exists"}
-
-        db.update_portfolio(
-            self.portfolio_id,
-            current_cash=portfolio["current_cash"] + total_proceeds,
-        )
-
-        # --- Record trade ---
-        trade_id = str(uuid.uuid4())
-        db.save_trade({
-            "trade_id": trade_id,
-            "portfolio_id": self.portfolio_id,
-            "symbol": symbol,
-            "action": "sell",
-            "shares": shares,
-            "price": price,
-            "total_value": total_proceeds,
-            "status": "executed",
-            "trigger": "agent",
-            "proposed_at": now,
-            "executed_at": now,
-        })
+        except ValueError as e:
+            return _refused(str(e))
 
         logger.info(
-            "SELL %s x%.4f @ $%.2f (proceeds $%.2f) — portfolio %s",
-            symbol, shares, price, total_proceeds, self.portfolio_id,
+            "%s %s x%d @ $%.2f — portfolio %s",
+            action.upper(), symbol, count, price, self.portfolio_id,
         )
-
+        total_key = "total_cost" if action == "buy" else "total_proceeds"
         return {
             "success": True,
             "symbol": symbol,
-            "shares": shares,
+            "shares": count,
             "price": price,
-            "total_proceeds": total_proceeds,
+            total_key: count * price,
         }
+
+
+def _refused(reason: str) -> dict:
+    return {"success": False, "error": reason}

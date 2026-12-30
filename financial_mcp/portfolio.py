@@ -3,9 +3,10 @@
 import logging
 import math
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from . import db, market_data
+from . import broker, db, engine, market_data, risk
+from .utils import as_number, parse_symbols
 
 logger = logging.getLogger(__name__)
 
@@ -20,6 +21,13 @@ MAX_CAPITAL = 1_000_000.0
 
 _RISK_FREE_DAILY = 0.05 / 252  # 5% annualized, per trading day
 _TRADING_DAYS_PER_YEAR = 252
+_MIN_SHARPE_DAYS = 20  # fewer daily returns than this is noise, not a ratio
+
+# Candidates considered by a rebalance when the caller names no symbols.
+_DEFAULT_UNIVERSE = [
+    "AAPL", "MSFT", "GOOGL", "AMZN", "NVDA", "META", "TSLA", "JPM", "V", "JNJ",
+    "SPY", "VOO", "VTI", "QQQ", "BND", "SCHD",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +42,8 @@ def create_portfolio(
     name: str | None = None,
 ) -> str:
     """Create a new portfolio after validating inputs. Returns the portfolio id."""
+    risk_profile = risk_profile.strip().lower()
+    horizon = horizon.strip().lower()
     if not (MIN_CAPITAL <= starting_capital <= MAX_CAPITAL):
         raise ValueError(
             f"starting_capital must be between {MIN_CAPITAL:,.0f} and "
@@ -57,6 +67,28 @@ def create_portfolio(
     )
 
 
+def value_holdings(holdings: list[dict]) -> list[dict]:
+    """Holdings with live price and market value.
+
+    A holding that cannot be priced is carried at cost and flagged.
+    """
+    valued = []
+    for h in holdings:
+        price = as_number(market_data.get_current_price(h["symbol"]))
+        stale = price is None or price <= 0
+        if stale:
+            price = h["avg_cost_basis"]
+        value = price * h["shares"]
+        valued.append({
+            **h,
+            "current_price": price,
+            "current_value": round(value, 2),
+            "gain_loss": round(value - h["avg_cost_basis"] * h["shares"], 2),
+            "price_unavailable": stale,
+        })
+    return valued
+
+
 def get_summary(portfolio_id: str) -> dict | None:
     """Build a full portfolio summary with live-priced holdings and allocations.
 
@@ -66,83 +98,48 @@ def get_summary(portfolio_id: str) -> dict | None:
     if portfolio is None:
         return None
 
-    holdings = db.get_holdings(portfolio_id)
-    cash = portfolio["current_cash"]
-
-    # Enrich each holding with live pricing.
-    enriched_holdings: list[dict] = []
-    holdings_value = 0.0
+    holdings = value_holdings(db.get_holdings(portfolio_id))
+    holdings_value = sum(h["current_value"] for h in holdings)
+    total_value = portfolio["current_cash"] + holdings_value
 
     for h in holdings:
-        current_price = market_data.get_current_price(h["symbol"])
-        if current_price is None:
-            current_price = h["avg_cost_basis"]
+        h["weight"] = round(h["current_value"] / total_value, 4) if total_value else 0.0
 
-        current_value = current_price * h["shares"]
-        cost_basis_total = h["avg_cost_basis"] * h["shares"]
-        gain_loss = current_value - cost_basis_total
-        holdings_value += current_value
+    sector_allocation = risk.get_sector_allocation(holdings, total_value)
+    geo_allocation = risk.get_geo_allocation(holdings, total_value)
 
-        enriched_holdings.append(
-            {
-                **h,
-                "current_price": current_price,
-                "current_value": round(current_value, 2),
-                "gain_loss": round(gain_loss, 2),
-                "weight": 0.0,  # placeholder; computed after total_value is known
-            }
-        )
-
-    total_value = cash + holdings_value
-
-    # Compute weights and allocation breakdowns.
-    sector_allocation: dict[str, float] = {}
-    geo_allocation: dict[str, float] = {}
-
-    for eh in enriched_holdings:
-        eh["weight"] = round(eh["current_value"] / total_value, 4) if total_value else 0.0
-
-        sector = eh.get("sector") or "unknown"
-        geo = eh.get("geography") or "unknown"
-        sector_allocation[sector] = sector_allocation.get(sector, 0.0) + eh["current_value"]
-        geo_allocation[geo] = geo_allocation.get(geo, 0.0) + eh["current_value"]
-
-    if total_value:
-        sector_allocation = {k: round(v / total_value, 4) for k, v in sector_allocation.items()}
-        geo_allocation = {k: round(v / total_value, 4) for k, v in geo_allocation.items()}
-
-    # Daily change from most recent snapshot.
+    # Daily change is measured against the last snapshot from an earlier day.
     daily_change = 0.0
     daily_change_pct = 0.0
-    snapshots = db.get_snapshots(portfolio_id, limit=1)
-    if snapshots:
-        prev_value = snapshots[0]["total_value"]
+    previous = _earlier_snapshots(portfolio_id)
+    if previous:
+        prev_value = previous[-1]["total_value"]
         daily_change = round(total_value - prev_value, 2)
         if prev_value:
             daily_change_pct = round(daily_change / prev_value, 4)
 
     return {
         "portfolio": portfolio,
-        "holdings": enriched_holdings,
+        "holdings": holdings,
         "total_value": round(total_value, 2),
         "holdings_value": round(holdings_value, 2),
         "daily_change": daily_change,
         "daily_change_pct": daily_change_pct,
-        "sector_allocation": sector_allocation,
-        "geo_allocation": geo_allocation,
+        "sector_allocation": {k: round(v, 4) for k, v in sector_allocation.items()},
+        "geo_allocation": {k: round(v, 4) for k, v in geo_allocation.items()},
     }
 
 
-def compute_performance(portfolio_id: str) -> dict:
-    """Compute key performance metrics from snapshot history.
+def compute_performance(portfolio_id: str, current_value: float | None = None) -> dict:
+    """Performance from starting capital, through daily snapshots, to live value.
 
-    Returns sensible zero-defaults when no snapshots are available.
+    ``sharpe_ratio`` is None until there are enough days to mean anything.
     """
     defaults = {
         "cumulative_return": 0.0,
         "daily_return": 0.0,
         "benchmark_return": 0.0,
-        "sharpe_ratio": 0.0,
+        "sharpe_ratio": None,
         "max_drawdown": 0.0,
     }
 
@@ -150,39 +147,26 @@ def compute_performance(portfolio_id: str) -> dict:
     if portfolio is None:
         return defaults
 
+    if current_value is None:
+        current_value = get_summary(portfolio_id)["total_value"]
+
     starting_capital = portfolio["starting_capital"]
-    snapshots = db.get_snapshots(portfolio_id, limit=365)  # newest-first
-    if not snapshots:
-        return defaults
+    values = [starting_capital]
+    values += [s["total_value"] for s in _earlier_snapshots(portfolio_id)]
+    values.append(current_value)
 
-    # Work in chronological order.
-    chronological = list(reversed(snapshots))
-    values = [s["total_value"] for s in chronological]
-    latest_value = values[-1]
-
-    # -- Cumulative return -----------------------------------------------------
-    cumulative_return = (latest_value / starting_capital - 1) if starting_capital else 0.0
-
-    # -- Daily return (last two snapshots) -------------------------------------
-    daily_return = 0.0
-    if len(values) >= 2 and values[-2]:
-        daily_return = values[-1] / values[-2] - 1
-
-    # -- Benchmark return (SPY over same period) -------------------------------
-    benchmark_return = _compute_benchmark_return(chronological)
-
-    # -- Sharpe ratio ----------------------------------------------------------
-    sharpe_ratio = _compute_sharpe(values)
-
-    # -- Max drawdown ----------------------------------------------------------
-    max_drawdown = _compute_max_drawdown(values)
+    cumulative_return = current_value / starting_capital - 1 if starting_capital else 0.0
+    daily_return = current_value / values[-2] - 1 if values[-2] else 0.0
+    sharpe = _compute_sharpe(values)
 
     return {
         "cumulative_return": round(cumulative_return, 4),
         "daily_return": round(daily_return, 4),
-        "benchmark_return": round(benchmark_return, 4),
-        "sharpe_ratio": round(sharpe_ratio, 4),
-        "max_drawdown": round(max_drawdown, 4),
+        "benchmark_return": round(
+            _compute_benchmark_return(portfolio["created_at"][:10]), 4
+        ),
+        "sharpe_ratio": None if sharpe is None else round(sharpe, 4),
+        "max_drawdown": round(_compute_max_drawdown(values), 4),
     }
 
 
@@ -192,21 +176,16 @@ def take_snapshot(portfolio_id: str) -> dict:
     if summary is None:
         raise ValueError(f"Portfolio {portfolio_id!r} not found")
 
-    performance = compute_performance(portfolio_id)
-    portfolio = summary["portfolio"]
+    performance = compute_performance(portfolio_id, summary["total_value"])
 
     snapshot = {
         "id": str(uuid.uuid4()),
         "portfolio_id": portfolio_id,
-        "snapshot_date": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+        "snapshot_date": _today(),
         "total_value": summary["total_value"],
-        "cash_value": portfolio["current_cash"],
+        "cash_value": summary["portfolio"]["current_cash"],
         "holdings_value": summary["holdings_value"],
-        "daily_return": performance["daily_return"],
-        "cumulative_return": performance["cumulative_return"],
-        "benchmark_return": performance["benchmark_return"],
-        "sharpe_ratio": performance["sharpe_ratio"],
-        "max_drawdown": performance["max_drawdown"],
+        **performance,
         "sector_allocation": summary["sector_allocation"],
         "geo_allocation": summary["geo_allocation"],
     }
@@ -215,44 +194,134 @@ def take_snapshot(portfolio_id: str) -> dict:
     return snapshot
 
 
+def rebalance(
+    portfolio_id: str, config: dict, trigger: str = "agent", symbols: str = ""
+) -> dict:
+    """Score a universe, sell weak holdings, buy strong candidates within limits."""
+    portfolio = db.get_portfolio(portfolio_id)
+    if portfolio is None:
+        raise ValueError(f"Portfolio {portfolio_id} not found")
+    risk_profile = portfolio["risk_profile"]
+
+    summary = get_summary(portfolio_id)
+    held = {h["symbol"]: h for h in summary["holdings"]}
+    universe = parse_symbols(symbols) or list(
+        dict.fromkeys([*held, *_DEFAULT_UNIVERSE])
+    )
+
+    scores = engine.score_universe(
+        symbols=universe,
+        holdings=summary["holdings"],
+        portfolio_value=summary["total_value"],
+        risk_profile=risk_profile,
+        config=config,
+    )
+
+    scoring_cfg = config.get("scoring", {})
+    buy_threshold = scoring_cfg.get("buy_threshold", 65)
+    sell_threshold = scoring_cfg.get("sell_threshold", 35)
+    buys = [s for s in scores if s["score"] >= buy_threshold and s["symbol"] not in held]
+    sells = [s for s in scores if s["score"] <= sell_threshold and s["symbol"] in held]
+
+    paper = broker.PaperBroker(portfolio_id)
+    executed: list[dict] = []
+    failed: list[dict] = []
+
+    def _trade(action: str, scored: dict, shares: int) -> None:
+        method = paper.execute_buy if action == "buy" else paper.execute_sell
+        result = method(
+            scored["symbol"], shares, trigger=trigger, formula_score=scored["score"]
+        )
+        (executed if result["success"] else failed).append({
+            "action": action, "symbol": scored["symbol"],
+            "result": result, "score": scored["score"],
+        })
+
+    for sell in sells:
+        _trade("sell", sell, int(held[sell["symbol"]]["shares"]))
+
+    after_sells = get_summary(portfolio_id)
+    cash = after_sells["portfolio"]["current_cash"]
+    total = after_sells["total_value"]
+    limits = config.get("position_limits", {}).get(risk_profile, {})
+    max_position = limits.get("max_position", 0.08)
+    min_cash = limits.get("min_cash", 0.10)
+    budget = max(0.0, cash - total * min_cash) * 0.80
+    total_score = sum(b["score"] for b in buys)
+
+    for buy in buys:
+        if budget <= 0 or total_score <= 0:
+            break
+        allocation = min(budget * buy["score"] / total_score, total * max_position)
+        price = as_number(market_data.get_current_price(buy["symbol"], fresh=True))
+        if price is None or price <= 0:
+            failed.append({
+                "action": "buy", "symbol": buy["symbol"], "score": buy["score"],
+                "result": {"success": False, "error": "No price available"},
+            })
+            continue
+        if int(allocation / price) > 0:
+            _trade("buy", buy, int(allocation / price))
+
+    snapshot = take_snapshot(portfolio_id)
+    db.update_portfolio(portfolio_id, last_rebalanced_at=snapshot["snapshot_date"])
+
+    scored_symbols = {s["symbol"] for s in scores}
+    return {
+        "portfolio_id": portfolio_id,
+        "trigger": trigger,
+        "universe_scored": len(scores),
+        "unavailable": [s for s in universe if s not in scored_symbols],
+        "buy_signals": len(buys),
+        "sell_signals": len(sells),
+        "trades_executed": executed,
+        "trades_failed": failed,
+        "snapshot": snapshot,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
 
 
-def _compute_benchmark_return(chronological_snapshots: list[dict]) -> float:
-    """SPY total return over the same date range as the snapshots."""
-    if len(chronological_snapshots) < 2:
-        return 0.0
+def _today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
-    start_date = chronological_snapshots[0]["snapshot_date"]
-    end_date = chronological_snapshots[-1]["snapshot_date"]
 
+def _earlier_snapshots(portfolio_id: str) -> list[dict]:
+    """Snapshots from before today, oldest first."""
+    today = _today()
+    snapshots = db.get_snapshots(portfolio_id, limit=365)  # newest first
+    return [s for s in reversed(snapshots) if s["snapshot_date"] < today]
+
+
+def _compute_benchmark_return(start_date: str) -> float:
+    """SPY total return from *start_date* through today."""
     try:
-        import yfinance as yf
-
-        hist = yf.Ticker("SPY").history(start=start_date, end=end_date)
-        if hist.empty or len(hist) < 2:
+        end = datetime.now(timezone.utc) + timedelta(days=1)  # end is exclusive
+        hist = market_data.ticker("SPY").history(
+            start=start_date, end=end.strftime("%Y-%m-%d")
+        )
+        closes = hist["Close"].dropna()
+        if len(closes) < 2:
             return 0.0
-        return float(hist["Close"].iloc[-1] / hist["Close"].iloc[0] - 1)
+        return float(closes.iloc[-1] / closes.iloc[0] - 1)
     except Exception:
         logger.debug("Benchmark (SPY) fetch failed; returning 0.0")
         return 0.0
 
 
-def _compute_sharpe(values: list[float]) -> float:
-    """Annualized Sharpe ratio from a chronological list of portfolio values."""
-    if len(values) < 3:
-        return 0.0
-
+def _compute_sharpe(values: list[float]) -> float | None:
+    """Annualized Sharpe ratio, or None with too little history."""
     daily_returns = [
         values[i] / values[i - 1] - 1
         for i in range(1, len(values))
         if values[i - 1]
     ]
 
-    if len(daily_returns) < 2:
-        return 0.0
+    if len(daily_returns) < _MIN_SHARPE_DAYS:
+        return None
 
     mean_return = sum(daily_returns) / len(daily_returns)
     excess_returns = [r - _RISK_FREE_DAILY for r in daily_returns]

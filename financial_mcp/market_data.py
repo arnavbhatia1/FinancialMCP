@@ -11,9 +11,16 @@ from statistics import median
 
 import yfinance as yf
 
-from .utils import TRADING_DAYS_PER_YEAR, safe_round
+from .utils import TRADING_DAYS_PER_YEAR, as_number, safe_round
 
 logger = logging.getLogger(__name__)
+
+# Used only when Yahoo does not say what a symbol is.
+_KNOWN_ETFS = {
+    "SPY", "QQQ", "IVV", "VOO", "VTI", "VXUS", "BND", "AGG", "GLD", "SLV",
+    "TLT", "IEF", "SHY", "VNQ", "SCHD", "VIG", "VYM", "IWM", "DIA", "EFA",
+}
+_INTERNATIONAL_ETFS = {"VXUS", "VEA", "VWO", "EFA", "IEFA", "IEMG", "EEM", "BNDX"}
 
 # ── Browser-impersonating session ─────────────────────────────────────────────
 # Yahoo blocks requests whose TLS fingerprint looks like a bot/datacenter client,
@@ -149,24 +156,53 @@ def get_fundamentals(symbol: str) -> dict | None:
         return None
 
 
-def get_current_price(symbol: str) -> float | None:
+def get_current_price(symbol: str, fresh: bool = False) -> float | None:
     """Return the latest price for *symbol*, or None on failure.
 
-    Tries ``info["currentPrice"]`` first, then falls back to the last
-    closing price from 1-day history.
+    History first — the chart endpoint stays reachable from cloud IPs even when
+    the .info/quote endpoint is rate-limited. ``fresh=True`` skips the cache.
     """
     try:
-        # History first — the chart endpoint stays reachable from cloud IPs even
-        # when the .info/quote endpoint is rate-limited.
+        if fresh:
+            with _cache_lock:
+                _cache.pop(f"hist:{symbol}:1d", None)
+                _cache.pop(f"info:{symbol}", None)
+
         hist = _history(symbol, "1d")
         if hist is not None and not hist.empty:
-            return float(hist["Close"].iloc[-1])
+            closes = hist["Close"].dropna()
+            if not closes.empty:
+                return float(closes.iloc[-1])
 
-        price = _info(symbol).get("currentPrice")
-        return float(price) if price is not None else None
+        return as_number(_info(symbol).get("currentPrice"))
     except Exception:
         logger.exception("get_current_price failed for %s", symbol)
         return None
+
+
+def get_asset_profile(symbol: str) -> dict:
+    """What a symbol is: asset_type, sector, company_name, geography, currency."""
+    try:
+        info = _info(symbol)
+    except Exception:
+        logger.exception("get_asset_profile failed for %s", symbol)
+        info = {}
+
+    quote_type = str(info.get("quoteType") or "").lower()
+    asset_type = {"equity": "stock", "": "stock"}.get(quote_type, quote_type)
+    if asset_type == "stock" and symbol in _KNOWN_ETFS:
+        asset_type = "etf"
+
+    country = info.get("country")
+    abroad = symbol in _INTERNATIONAL_ETFS or (country and country != "United States")
+
+    return {
+        "asset_type": asset_type,
+        "sector": info.get("sector"),
+        "company_name": info.get("longName") or info.get("shortName"),
+        "geography": "international" if abroad else "us",
+        "currency": info.get("currency"),
+    }
 
 
 def get_momentum_signals(symbol: str) -> dict | None:
