@@ -183,7 +183,10 @@ def _resolve_contract(market_name: str) -> str | None:
     Among matches in the latest report, a contract named exactly as asked
     ("GOLD - <exchange>") wins; otherwise the largest open interest does.
     """
+    # "%" and "_" are wildcards to the API and would match any market.
     query = market_name.strip().upper()
+    if not query or "%" in query or "_" in query:
+        return None
     if query in _MARKET_CODES:
         return _MARKET_CODES[query]
 

@@ -2,10 +2,12 @@
 
 import argparse
 import functools
+import inspect
 import json
 import logging
 import math
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -125,12 +127,44 @@ mcp = FastMCP(
 )
 
 
+# Yahoo tickers: letters and digits, with "." "-" "=" "^" for classes,
+# exchanges, FX, futures and indexes.
+_SYMBOL = re.compile(r"\^?[A-Z0-9][A-Z0-9.\-=&]{0,19}")
+# Out-of-range counts are clamped, not sent to a data source.
+_BOUNDS = {"count": (1, 100), "limit": (1, 10000), "days": (1, 36500), "months": (1, 360)}
+_REQUIRED_TEXT = ("market", "query", "country")
+
+
+def _checked(fn):
+    """Validate and bound arguments before the tool body sees them."""
+    signature = inspect.signature(fn)
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        for name, value in bound.arguments.items():
+            if name == "symbol" and not _SYMBOL.fullmatch(normalize_symbol(value)):
+                return _error(fn.__name__, f"Invalid symbol: {value[:40]!r}")
+            if name in _REQUIRED_TEXT and not value.strip():
+                return _error(fn.__name__, f"{name} is required")
+            if name in _BOUNDS:
+                low, high = _BOUNDS[name]
+                bound.arguments[name] = max(low, min(value, high))
+        return fn(*bound.args, **bound.kwargs)
+
+    return run
+
+
 def _tool(fn):
     """Register *fn* to run in a worker thread.
 
     Tools block on network calls; on the event loop, one slow scan would stall
-    every other request. The plain function is returned for direct use.
+    every other request. The checked synchronous function is returned for
+    direct use.
     """
+    fn = _checked(fn)
+
     @functools.wraps(fn)
     async def run(*args, **kwargs):
         return await anyio.to_thread.run_sync(functools.partial(fn, *args, **kwargs))

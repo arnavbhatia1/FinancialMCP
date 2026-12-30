@@ -29,6 +29,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
   "nothing found"; an unlisted option expiry silently used another.
 - **Sources:** FRED failures logged the API key; "GDP Growth" was the GDP level;
   TIPS auction filter returned nothing.
+- **Inputs:** an empty market name returned a signal for an unrelated future;
+  malformed symbols and empty searches now error, and counts are bounded.
 - **Server:** one slow tool stalled all others; output could contain `NaN`.
 - **Long-running portfolios:** a split looked like a crash; dividends were
   never paid; bond funds were stress-tested as stocks; Sharpe treated gaps

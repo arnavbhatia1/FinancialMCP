@@ -416,7 +416,8 @@ def get_analyst_ratings(symbol: str) -> dict | None:
             if trend:
                 break
 
-        if not info and not trend:
+        # Yahoo answers unknown tickers with a near-empty dict, not an error.
+        if not trend and not info.get("targetMeanPrice") and not info.get("recommendationKey"):
             return None
 
         current_price = info.get("currentPrice") or info.get("previousClose")
