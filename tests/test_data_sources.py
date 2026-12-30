@@ -68,3 +68,27 @@ def test_cftc_crude_oil_means_nymex_wti(monkeypatch):
         _cot_row("067651", "WTI-PHYSICAL - NEW YORK MERCANTILE EXCHANGE", 100),
     ])
     assert cftc.get_positioning("Crude Oil")["market"].startswith("WTI-PHYSICAL")
+
+
+def test_sec_search_reports_cik_form_and_document_url(monkeypatch):
+    hit = {
+        "_id": "0001214659-26-015552:doc.htm",
+        "_source": {
+            "ciks": ["0001350487"],
+            "form": "497K",
+            "file_num": ["333-132380"],
+            "file_date": "2026-12-17",
+            "display_names": ["WisdomTree Trust  (WT)  (CIK 0001350487)"],
+        },
+    }
+    monkeypatch.setattr(
+        sec_edgar, "_sec_get", lambda url, **kw: FakeResponse({"hits": {"hits": [hit]}})
+    )
+    row = sec_edgar.search_filings("ai")[0]
+    assert row["cik"] == "0001350487"
+    assert row["filing_type"] == "497K"
+    assert row["ticker"] == "WT"
+    assert row["accession_number"] == "0001214659-26-015552"
+    assert row["url"] == (
+        "https://www.sec.gov/Archives/edgar/data/1350487/000121465926015552/doc.htm"
+    )

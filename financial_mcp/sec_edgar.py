@@ -9,6 +9,8 @@ empty container -- callers never need to handle EDGAR errors.
 """
 
 import logging
+import os
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlencode
@@ -21,9 +23,19 @@ logger = logging.getLogger(__name__)
 # Module-level state
 # ---------------------------------------------------------------------------
 
+_DEFAULT_USER_AGENT = (
+    "financial-mcp-server (+https://github.com/arnavbhatia1/FinancialMCP)"
+)
+
+
+def _user_agent() -> str:
+    """SEC asks callers to identify themselves; operators set SEC_USER_AGENT."""
+    return os.environ.get("SEC_USER_AGENT", "").strip() or _DEFAULT_USER_AGENT
+
+
 _SESSION = requests.Session()
 _SESSION.headers.update({
-    "User-Agent": "FinancialMCP/1.0 (arnav.cal@gmail.com)",
+    "User-Agent": _user_agent(),
     "Accept": "application/json",
 })
 
@@ -326,32 +338,26 @@ def search_filings(
         results: list[dict] = []
         for hit in hits[:count]:
             source = hit.get("_source", {})
-            file_date = source.get("file_date", "")
-            entity_name = source.get("entity_name", "")
-            form_type = source.get("form_type", "")
-            file_num = source.get("file_num", "")
-            tickers = source.get("tickers", "")
-            display_names = source.get("display_names", [])
+            ciks = source.get("ciks") or [""]
+            names = source.get("display_names") or [""]
+            # display_names look like "Apple Inc.  (AAPL)  (CIK 0000320193)".
+            ticker = re.search(r"\(([A-Z][A-Z0-9.\-]*)(?:, [^)]*)?\)", names[0])
 
-            # Extract the accession number from the _id field.
-            accession = hit.get("_id", "")
-
-            # Build a URL to the filing on SEC.
-            acc_no_dashes = accession.replace("-", "")
-            sec_url = (
-                f"https://www.sec.gov/Archives/edgar/data/{acc_no_dashes}/"
-                if accession
-                else ""
-            )
+            # _id is "<accession number>:<document file name>".
+            accession, _, document = hit.get("_id", "").partition(":")
 
             results.append({
-                "company_name": entity_name or (display_names[0] if display_names else ""),
-                "ticker": tickers,
-                "cik": file_num,
-                "filing_type": form_type,
-                "date": file_date,
+                "company_name": names[0],
+                "ticker": ticker.group(1) if ticker else "",
+                "cik": ciks[0],
+                "filing_type": source.get("form") or source.get("file_type", ""),
+                "date": source.get("file_date", ""),
                 "accession_number": accession,
-                "url": sec_url,
+                "url": (
+                    _filing_url(ciks[0], accession, document)
+                    if ciks[0] and accession
+                    else ""
+                ),
             })
 
         return results
